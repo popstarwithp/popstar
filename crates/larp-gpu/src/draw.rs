@@ -1760,7 +1760,8 @@ impl Watches {
         }
     }
 
-    /// The ranges kept.
+    /// The ranges kept (larp has no counter line that reads it: its test does).
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.short.len() + self.long.len()
     }
