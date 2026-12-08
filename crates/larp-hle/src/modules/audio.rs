@@ -511,6 +511,13 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    drop(xma);
+    // Every voice's buffers, made now rather than as the voices play.
+    let mut spare = lock(&BUFFERS);
+    spare.reserve(counts[4] as usize);
+    while spare.len() < counts[4] as usize {
+        spare.push(VoiceBuffers::new());
+    }
     S_OK
 }
 
@@ -644,6 +651,64 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
+
+/// A voice's buffers: its PCM, its decode scratch and its frame bytes.
+struct VoiceBuffers {
+    pcm: VecDeque<i16>,
+    scratch: Vec<i16>,
+    frame_buf: Vec<u8>,
+}
+
+/// Room for a frame and a block on their way out, per channel.
+const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
+
+impl VoiceBuffers {
+    /// With room for two channels.
+    fn new() -> Self {
+        VoiceBuffers {
+            pcm: VecDeque::with_capacity(VOICE_SAMPLES),
+            scratch: Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+        }
+    }
+
+    fn cleared(mut self) -> Self {
+        self.pcm.clear();
+        self.scratch.clear();
+        self.frame_buf.clear();
+        self
+    }
+}
+
+/// The buffers of disabled voices, for the next ones enabled. Voices are
+/// enabled and disabled by the title's audio thread and fed by the
+/// decoder's, both on a deadline: neither allocates or frees for a voice
+/// once there are buffers (the process heap's lock is every thread's, and a
+/// long session makes it slow to get). As larp-dan has it (`larp-dan-src`
+/// 5842903, from gamingwithhomie's larp PR #763 by DavidDsz), by way of
+/// nerr-fork eb8337b.
+static BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
+
+fn take_buffers() -> VoiceBuffers {
+    let spare = lock(&BUFFERS).pop();
+    spare.unwrap_or_else(VoiceBuffers::new)
+}
+
+fn give_buffers(buffers: VoiceBuffers) {
+    let buffers = buffers.cleared();
+    let mut spare = lock(&BUFFERS);
+    // (Room for every voice was made with the context array.)
+    if spare.len() < spare.capacity() {
+        spare.push(buffers);
+    } else {
+        drop(spare);
+        drop(buffers);
+    }
+}
+
+/// Counts the enable commands, for the decoding pass ([`Xma::pump`]): a
+/// voice enabled while a pass runs is taken into that pass.
+static ENABLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -855,11 +920,17 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        // From the pool; a voice enabled again without being disabled gives
+        // its own.
+        let VoiceBuffers { pcm, scratch, frame_buf } = match voice.take() {
+            Some(old) => VoiceBuffers { pcm: old.pcm, scratch: old.scratch, frame_buf: old.frame_buf }.cleared(),
+            None => take_buffers(),
+        };
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -873,6 +944,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
+        ENABLE_SEQ.fetch_add(1, Ordering::Release);
         wake_decoder();
     }
 
@@ -906,6 +978,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(VoiceBuffers { pcm: voice.pcm, scratch: voice.scratch, frame_buf: voice.frame_buf });
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -937,13 +1010,31 @@ impl Xma {
             return;
         }
         let start = Instant::now();
-        busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
-        }));
+        let listed = |busy: &mut Vec<u32>| {
+            busy.clear();
+            busy.extend((0..self.slots.len() as u32).filter(|&i| {
+                self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+            }));
+        };
+        let mut enables = ENABLE_SEQ.load(Ordering::Acquire);
+        listed(busy);
         let mut active = 0;
         let mut first = true;
-        while !busy.is_empty() {
+        loop {
+            // A voice enabled since the list was made is put in it: a pass
+            // over many voices lasts up to tens of milliseconds, and the
+            // title's voices are chains of contexts some 20 to 30 ms long,
+            // so a context enabled behind the list waited for the pass's
+            // end for its first block (larp-dan measured 4 to 9 % of voices
+            // over 3 ms, some over 12 ms; `larp-dan-src` 6f43247).
+            let now = ENABLE_SEQ.load(Ordering::Acquire);
+            if now != enables {
+                enables = now;
+                listed(busy);
+            }
+            if busy.is_empty() {
+                break;
+            }
             busy.retain(|&index| {
                 let Some(context) = self.context(index) else {
                     return false;
@@ -1589,6 +1680,44 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A voice enabled again (without a disable between) starts with its own
+    /// buffers emptied, not new ones; disabled, it gives them back emptied
+    /// (nerr-fork eb8337b's test, with larp's buffers).
+    #[test]
+    fn xma_reenabled_voices_reuse_cleared_buffers() {
+        let mut words = [0u32; 16];
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        // 48 kHz mono.
+        state.context(0).unwrap().set_field(1, 27, 2, 3);
+        let held = |state: &Xma| {
+            let voice = lock(&state.slots[0].voice);
+            let v = voice.as_ref().unwrap();
+            (v.pcm.len(), v.scratch.len(), v.pcm.capacity(), v.scratch.as_ptr() as usize)
+        };
+
+        state.enable(0);
+        {
+            let mut voice = lock(&state.slots[0].voice);
+            let v = voice.as_mut().unwrap();
+            v.pcm.extend([1i16; 300]);
+            v.scratch.extend([2i16; 300]);
+        }
+        let (_, _, pcm_room, scratch_at) = held(&state);
+
+        state.enable(0);
+        let (pcm, scratch, room, at) = held(&state);
+        assert_eq!((pcm, scratch), (0, 0), "old samples are gone");
+        assert_eq!((room, at), (pcm_room, scratch_at), "the same buffers, not new ones");
+
+        // (Room in the pool, as the context array makes it.)
+        lock(&BUFFERS).reserve(1);
+        state.disable(0);
+        assert!(lock(&state.slots[0].voice).is_none());
+        let spare = lock(&BUFFERS);
+        let back = spare.iter().find(|b| b.scratch.as_ptr() as usize == scratch_at);
+        assert!(back.is_some_and(|b| b.pcm.is_empty() && b.scratch.is_empty()), "given back emptied");
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
