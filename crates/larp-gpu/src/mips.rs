@@ -575,7 +575,15 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let hosted = shape.as_deref().and_then(Hosted::for_handle);
+            // Its texture is made on a thread of ours while the read is on
+            // its way, not by the drain that first uploads into it.
+            if let Some(hosted) = &hosted {
+                crate::texevents::make_ahead(hosted);
+            }
+            (hosted, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {

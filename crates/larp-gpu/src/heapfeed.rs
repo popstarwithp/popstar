@@ -193,8 +193,119 @@ pub(crate) struct Queued {
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken`] decrements `waiting` once per cut. 0 for a copy
+    /// cut from an announcing thread's chunk, which the chunk counts for
+    /// ([`Feed::chunks`]).
     pieces: u32,
+}
+
+/// Upload memory an announcing thread takes at once for its next copies
+/// ([`Tail`]): one cut of the arena for many small announcements.
+const CHUNK: u64 = 64 << 10;
+/// An announcement of more than this is a piece of its own.
+const CHUNK_PIECE_MOST: u64 = 16 << 10;
+/// A thread's announcement that begins this many bytes or fewer behind the
+/// end of its last one joins that one's copy, the bytes between taken from
+/// title memory too ([`gap_most`]).
+const GAP_MOST: u64 = 4096;
+/// Copies queued after a thread's last one that are looked at for a join
+/// ([`joins`]); with more, the announcement is a copy of its own.
+const LOOK_BACK: usize = 64;
+
+/// `LARP_OPT_FEED_MERGE=0`: an announcement joins its thread's last copy
+/// only where it begins exactly at its end (default: within [`GAP_MOST`]).
+fn gap_most() -> u64 {
+    if crate::perf_flags::opt_feed_merge() { GAP_MOST } else { 0 }
+}
+
+/// Whether an announcement of `[at, at + len)` (offsets in the card buffer)
+/// joins the copy of `[last.0, last.0 + last.1)` its thread queued last:
+/// the bytes between them, if so. It begins at that copy's end or at most
+/// `gap` behind it, and none of the copies queued since (`later`: where and
+/// how long) writes a byte from that copy's end to the announcement's: such
+/// a copy holds older bytes than the announcement's and runs after the
+/// copy joined.
+fn joins(last: (u64, u64), mut later: impl ExactSizeIterator<Item = (u64, u64)>, at: u64, len: u64, gap: u64) -> Option<u64> {
+    let end = last.0 + last.1;
+    if at < end || at - end > gap || later.len() > LOOK_BACK {
+        return None;
+    }
+    let to = at + len;
+    later.all(|(a, n)| a >= to || a + n <= end).then_some(at - end)
+}
+
+/// Bytes of title memory to take into upload memory once the feed's lock
+/// is let go ([`Feed::queue`]).
+struct Take {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+    /// Of `len`, the bytes at its start that lie between the copy joined
+    /// and the announcement ([`joins`]).
+    gap: usize,
+}
+
+impl Take {
+    fn run(self) {
+        if self.gap == 0 {
+            take(self.src, self.dst, self.len);
+            return;
+        }
+        if crate::safecopy::copy_known(self.src as *const u8, self.dst, self.len) {
+            return;
+        }
+        // The bytes between could not be read where they are: each part by
+        // itself, so that what they are does not decide the announcement's.
+        take(self.src, self.dst, self.gap);
+        // SAFETY: inside the `len` bytes of upload memory.
+        take(self.src + self.gap, unsafe { self.dst.add(self.gap) }, self.len - self.gap);
+    }
+}
+
+/// What an announcing thread keeps of its chunk of upload memory and of
+/// the copy it queued last, while the feed's queue is the one it queued
+/// into (`generation`: [`Feed::generation`]).
+struct Tail {
+    generation: u64,
+    arena: usize,
+    /// The chunk: where it begins in its arena's buffer and in memory, its
+    /// bytes, and those used.
+    offset: u64,
+    data: *mut u8,
+    len: u64,
+    used: u64,
+    /// The thread's last copy in the queue, if it queued one from the chunk.
+    entry: Option<usize>,
+}
+
+thread_local! {
+    static TAIL: std::cell::RefCell<Tail> = const {
+        std::cell::RefCell::new(Tail {
+            generation: u64::MAX,
+            arena: 0,
+            offset: 0,
+            data: std::ptr::null_mut(),
+            len: 0,
+            used: 0,
+            entry: None,
+        })
+    };
+}
+
+/// Held shared by an announcement from before it queues its copy until its
+/// bytes are in upload memory, and alone by a submission while it takes the
+/// queue: the bytes are taken with the feed's lock let go (40 MB a frame in
+/// 16,000 announcements from thirteen threads stood behind that one lock),
+/// and no copy goes to the card before its bytes are there. Always taken
+/// before the feed's lock.
+static TAKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn taking() -> std::sync::RwLockReadGuard<'static, ()> {
+    TAKING.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn taking_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TAKING.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The card buffer and what it is of.
@@ -206,9 +317,10 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement reserves its place
+/// in upload memory and queues its copy under it, and takes its bytes once
+/// it has let the lock go, holding [`TAKING`] shared until they are there
+/// ([`Feed::queue`]); a submission takes the queue with [`TAKING`] alone.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -218,6 +330,11 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// The arenas of the chunks cut since the queue was last taken: each
+    /// counts as one piece waiting in its arena.
+    chunks: Vec<usize>,
+    /// Counts the takings of the queue: a thread's [`Tail`] is of one.
+    generation: u64,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +355,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    chunks: Vec::new(),
+    generation: 0,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -323,8 +442,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, reserved for
+    // this thread under the feed's lock ([`Feed::queue`]).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -385,24 +504,109 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    ///
+    /// The copy is queued here and its place in upload memory is the
+    /// caller's alone; the bytes are taken by the caller once the lock is
+    /// let go (the [`Take`] that comes back; none where they were taken
+    /// here, with the check). The caller holds [`TAKING`] shared until
+    /// then. An announcement reserves its place after the title's write it
+    /// announces, and reads after it reserved: so of two copies of a byte
+    /// the later in the queue never holds bytes older than a write the
+    /// earlier one was announced for.
+    ///
+    /// Small announcements are cut from a chunk of upload memory the thread
+    /// keeps ([`Tail`]), and one that begins at the end of the thread's
+    /// last copy, or at most [`gap_most`] behind it, joins that copy
+    /// ([`joins`]) with the bytes between taken from title memory too: one
+    /// copy on the card for a run of the thread's announcements. The bytes
+    /// between are title memory the card reads where it is on the console;
+    /// they go up as they are now, before their own announcement if one is
+    /// still to come. Not where they meet the card's own ranges.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<Take>, Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let at = (from - start) as u64;
+        let generation = self.generation;
+        let taken = TAIL.with(|tail| -> Result<Take, Want> {
+            let mut tail = tail.borrow_mut();
+            let live = tail.generation == generation;
+            // Joined to the thread's last copy.
+            if live
+                && let Some(index) = tail.entry
+                && let Some(last) = self.queued.get(index)
+                && last.arena == Some(tail.arena)
+                && last.offset + last.len == tail.offset + tail.used
+                && let Some(gap) =
+                    joins((last.at, last.len), self.queued[index + 1..].iter().map(|q| (q.at, q.len)), at, len, gap_most())
+                && tail.used + gap + len <= tail.len
+                && (gap == 0 || !self.own_meets(from - gap as usize, from))
+            {
+                // SAFETY: inside the thread's chunk.
+                let dst = unsafe { tail.data.add(tail.used as usize) };
+                tail.used += gap + len;
+                self.queued[index].len += gap + len;
+                return Ok(Take { src: from - gap as usize, dst, len: (gap + len) as usize, gap: gap as usize });
+            }
+            // A copy of its own from the thread's chunk.
+            if len <= CHUNK_PIECE_MOST {
+                let begin = tail.used.next_multiple_of(16);
+                if !live || begin + len > tail.len {
+                    let Piece { offset, data, arena, .. } = self.staging.cut_from(CHUNK, made)?;
+                    let arena = arena.expect("a chunk is cut from an arena");
+                    self.chunks.push(arena);
+                    *tail = Tail { generation, arena, offset, data, len: CHUNK, used: 0, entry: None };
+                }
+                let begin = tail.used.next_multiple_of(16);
+                let buffer = self.staging.buffer(tail.arena);
+                // Pushed as it is, never coalesced with another's copy
+                // ([`Feed::push_queued`]): the thread's entry is this one.
+                tail.entry = Some(self.queued.len());
+                tail.used = begin + len;
+                if self.queued.is_empty() {
+                    QUEUED.store(true, Ordering::Release);
+                }
+                self.queued.push(Queued { buffer, offset: tail.offset + begin, arena: Some(tail.arena), at, len, pieces: 0 });
+                // SAFETY: inside the thread's chunk.
+                return Ok(Take { src: from, dst: unsafe { tail.data.add(begin as usize) }, len: len as usize, gap: 0 });
+            }
+            // A piece of its own; the thread's next small one does not join it.
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            tail.entry = None;
+            self.push_queued(buffer, offset, arena, at, len);
+            Ok(Take { src: from, dst: data, len: len as usize, gap: 0 })
+        })?;
         // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        // upload memory (write-combined: not read back), under the lock.
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
-            let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            let beside = &mut model[taken.src - start..taken.src - start + taken.len];
+            take(taken.src, beside.as_mut_ptr(), taken.len);
+            // SAFETY: `dst` is mapped upload memory of `len` bytes, apart
+            // from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), taken.dst, taken.len) };
+            return Ok(None);
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        Ok(Some(taken))
+    }
+
+    /// Whether title memory `[from, to)` meets one of the card's own ranges.
+    fn own_meets(&self, from: usize, to: usize) -> bool {
+        let i = self.cards_own.partition_point(|&(_, b)| b <= from);
+        self.cards_own.get(i).is_some_and(|&(a, _)| a < to)
+    }
+
+    /// The queue for submission `number`, with [`TAKING`] held alone by
+    /// the caller: every copy's bytes are in upload memory. The pieces and
+    /// the chunks are taken by `number`, and the threads' chunks end with
+    /// the queue ([`Tail`]).
+    fn take_queue(&mut self, number: u64) -> Vec<Queued> {
+        self.generation += 1;
+        let queued = std::mem::take(&mut self.queued);
+        let staging = &mut self.staging;
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| staging.taken(arena, number));
+        for arena in std::mem::take(&mut self.chunks) {
+            self.staging.taken(Some(arena), number);
+        }
+        queued
     }
 }
 
@@ -436,21 +640,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        match feed.queue(start, start, end, &mut made) {
+            // (Under the lock: an announcement is before the fill or after it.)
+            Ok(taken) => taken.into_iter().for_each(Take::run),
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
         }
@@ -647,7 +855,13 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // The bytes to take once the lock is let go: one range nearly always
+    // (more where the card's own ranges cut the announcement).
+    let mut takes: (Option<Take>, Vec<Take>) = (None, Vec::new());
     loop {
+        // Until this round's bytes are taken: no submission takes the
+        // queue meanwhile. Not across the making of upload memory below.
+        let shared = taking();
         let mut feed = feed();
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
@@ -665,7 +879,11 @@ pub fn written(address: usize, len: usize, event: Event) {
             let mut kept = 0;
             for (a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                    Ok(taken) => {
+                        match (&takes.0, taken) {
+                            (None, taken) => takes.0 = taken,
+                            (Some(_), taken) => takes.1.extend(taken),
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -693,6 +911,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        takes.0.take().into_iter().chain(takes.1.drain(..)).for_each(Take::run);
+        drop(shared);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1771,13 +1991,14 @@ fn take_queued_pieces<T>(
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
+        // No announcement is between reserving its copy and taking its bytes.
+        let _alone = taking_alone();
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = feed.take_queue(number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1793,13 +2014,14 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
+        // No announcement is between reserving its copy and taking its bytes.
+        let _alone = taking_alone();
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = feed.take_queue(number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -2162,5 +2384,41 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::{Take, joins};
+
+    /// A take puts the bytes into upload memory, joined to a copy or not.
+    #[test]
+    fn a_take_copies_its_bytes() {
+        let src: Vec<u8> = (0..200u8).collect();
+        for gap in [0, 40] {
+            let mut dst = vec![0xeeu8; 200];
+            Take { src: src.as_ptr() as usize, dst: dst.as_mut_ptr(), len: 200, gap }.run();
+            assert_eq!(dst, src, "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn an_announcement_joins_its_threads_last_copy_only_ahead_of_no_later_copy() {
+        let none = || [].into_iter();
+        // At the end, and within the gap; not before the end, not further.
+        assert_eq!(joins((100, 50), none(), 150, 10, 0), Some(0));
+        assert_eq!(joins((100, 50), none(), 160, 10, 0), None);
+        assert_eq!(joins((100, 50), none(), 160, 10, 64), Some(10));
+        assert_eq!(joins((100, 50), none(), 215, 10, 64), None);
+        assert_eq!(joins((100, 50), none(), 149, 10, 64), None);
+        // A copy queued since that writes the bytes between or the
+        // announcement's own would run after the joined copy with older
+        // bytes: no join. One that writes elsewhere, or only the last
+        // copy's own bytes, does not matter.
+        assert_eq!(joins((100, 50), [(155, 2)].into_iter(), 160, 10, 64), None);
+        assert_eq!(joins((100, 50), [(165, 20)].into_iter(), 160, 10, 64), None);
+        assert_eq!(joins((100, 50), [(170, 20), (0, 100), (120, 30)].into_iter(), 160, 10, 64), Some(10));
+        // Too many queued since to look at.
+        assert_eq!(joins((100, 50), (0..65u32).map(|i| (1000 + u64::from(i), 1)), 150, 10, 64), None);
     }
 }

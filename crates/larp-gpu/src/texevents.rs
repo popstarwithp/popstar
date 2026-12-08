@@ -981,6 +981,36 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
+/// Has `hosted`'s texture made on a thread of ours, for one a drain would
+/// else make on the thread that prepares the frame's submissions (a mip
+/// handle's change: about 3 ms a frame there while the title streams). If
+/// `hosted` is let go first, nothing is made; a drain that needs it first
+/// makes it, or waits for the making under way ([`Hosted::texture`]).
+pub(crate) fn make_ahead(hosted: &Arc<Hosted>) {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<std::sync::Weak<Hosted>>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<std::sync::Weak<Hosted>>();
+        let work = move || {
+            crate::host::frame_thread();
+            for hosted in receive {
+                if let Some(hosted) = hosted.upgrade() {
+                    let _ = hosted.texture(Maker::Thread);
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-textures-ahead".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no thread to make textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    if let Some(send) = thread {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Arc::downgrade(hosted));
+    }
+}
+
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,

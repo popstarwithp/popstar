@@ -189,6 +189,12 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// The buffer of arena `arena`, in which a piece cut from it waits
+    /// (so the arena is there).
+    pub(crate) fn buffer(&self, arena: usize) -> ID3D12Resource {
+        self.arenas[arena].as_ref().expect("an arena a piece waits in").buffer.clone()
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
