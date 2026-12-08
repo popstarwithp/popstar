@@ -146,6 +146,10 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// Draws run on the host so far (the moving benchmark's "world reached" test, `larp_hle::benchfly`).
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

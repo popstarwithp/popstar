@@ -257,6 +257,12 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The moving benchmark (`LARP_DRIVE_BENCH=1`; unset: nothing installed
+    // or started), as cnf-extras has it. Its addresses are one build's.
+    if hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
+        // SAFETY: the image is mapped at its base and no title code runs yet.
+        unsafe { larp_hle::benchfly::install(image.base()) };
+    }
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

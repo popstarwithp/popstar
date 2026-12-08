@@ -949,6 +949,13 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        // `LARP_DRIVE_BENCH`'s presses on slot 0 (off: one load), a stand-in
+        // pad there when none is connected.
+        let mut pads = pads;
+        if crate::benchfly::holding() {
+            let pad = pads[0].get_or_insert_with(PadState::default);
+            crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A);
+        }
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();

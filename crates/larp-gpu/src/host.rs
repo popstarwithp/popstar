@@ -621,6 +621,8 @@ impl Spans {
 }
 
 mod copy_stream;
+/// `LARP_BENCH_CSV`, `LARP_EXIT_AFTER`, `LARP_EXIT_WHEN` for the frame meter ([`Meter`]).
+mod frame_log;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -14711,17 +14713,25 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// (`LARP_BENCH_CSV`) The frame CSV; `None` when off.
+    bench: Option<frame_log::FrameLog>,
+    /// Whether this meter has offered its window to the program's own end
+    /// (`LARP_EXIT_AFTER`, `LARP_EXIT_WHEN`).
+    exit_armed: bool,
 }
 
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
+            bench: frame_log::FrameLog::open(now, drawn),
+            exit_armed: false,
             since: now,
             frames: 0,
             line_frames: 0,
             headline: Headline::default(),
-            drawn: crate::draw::drawn(),
+            drawn,
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -14773,6 +14783,13 @@ impl Meter {
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        if let Some(bench) = &mut self.bench {
+            bench.present(now, crate::draw::drawn());
+        }
+        if !self.exit_armed {
+            self.exit_armed = true;
+            frame_log::arm_exit(hwnd.0 as usize);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
