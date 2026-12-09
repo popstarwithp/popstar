@@ -34,6 +34,7 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
+pub mod joinwake;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
