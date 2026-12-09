@@ -1,15 +1,13 @@
 # Changelog
 
-popstar is Popstar's fork of [larpcity/larp](https://github.com/larpcity/larp). Each release lists what
+popstar is a fork of [larpcity/larp](https://github.com/larpcity/larp). Each release lists what
 changed since the one before; the first lists everything since the fork's upstream base.
 
 ## popstar 2026.12.09
 
 First release. Based on larpcity/larp commit 4cca837, with the changes below.
 
-### Work by Popstar
-
-Written by Popstar (some of it first in nerr-fork, Popstar's earlier fork):
+### Changes in this fork
 
 - **Audio stutter fixes:**
   - reverb convolutions run on a thread of their own instead of the audio pass;
@@ -65,4 +63,4 @@ author):
 - **From [bandaid](https://github.com/dasidk/bandaid):** the idea of recording equal global
   barriers once.
 - **From larp-dilih:** no NaN or infinity reaches DLSS.
-- **From cnf-extras (MackarelGhost):** the unattended drive benchmark.
+- **From MackarelGhost:** the unattended drive benchmark.
