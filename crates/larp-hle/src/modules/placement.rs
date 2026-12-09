@@ -342,9 +342,47 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text), and gives it the console's floating
+/// point mode ([`console_float_mode`]). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Sets flush-to-zero and denormals-are-zero on the calling thread, the mode
+/// the console runs title code in; without it, decaying audio and physics
+/// tails reach denormals, which x86 handles in slow microcode.
+pub fn console_float_mode() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -375,9 +413,10 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// A title image's new thread: started in the console's floating point mode
+/// ([`title_start`]) and bound where the title's threads run (the module's
+/// text) before it runs: created suspended, bound, then let go unless the
+/// title asked for it suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -387,10 +426,27 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let (start, parameter, wrapped) = if start.is_null() {
+        (start, parameter, None)
+    } else {
+        // SAFETY: the title passes a thread start routine.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    };
+    let made = |thread: *mut c_void| {
+        if thread.is_null()
+            && let Some(wrapped) = wrapped
+        {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        return made(create(attributes, stack, start, parameter, flags, id));
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
@@ -646,5 +702,53 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: reads this thread's SSE control word.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+        csr
+    }
+
+    /// Writes the thread's MXCSR and the smallest denormal times one.
+    #[cfg(target_arch = "x86_64")]
+    extern "system" fn report_mxcsr(out: *mut std::ffi::c_void) -> u32 {
+        let tiny = std::hint::black_box(f32::from_bits(1));
+        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
+        unsafe { out.cast::<[u32; 2]>().write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]) };
+        7
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_float_mode_flushes_denormals() {
+        let seen = std::thread::spawn(|| {
+            super::console_float_mode();
+            let mut seen = [0u32; 2];
+            report_mxcsr((&raw mut seen).cast());
+            seen
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen[0] & super::FTZ_DAZ, super::FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+        assert_eq!(seen[1], 0, "the denormal was kept");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn title_threads_start_in_the_console_float_mode() {
+        let mut seen = [0u32; 2];
+        let thread = super::CreateThread(std::ptr::null(), 0, report_mxcsr as *const std::ffi::c_void, (&raw mut seen).cast(), 0, std::ptr::null_mut());
+        assert!(!thread.is_null());
+        let wait = crate::modules::files::host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut std::ffi::c_void, u32) -> u32);
+        let code = crate::modules::files::host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32);
+        assert_eq!(wait(thread, 10_000), 0);
+        let mut exit = 0;
+        assert!(code(thread, &mut exit) != 0);
+        assert_eq!(exit, 7, "the title's routine ran with its parameter");
+        assert_eq!(seen[0] & super::FTZ_DAZ, super::FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+        crate::modules::files::host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut std::ffi::c_void) -> i32)(thread);
     }
 }
