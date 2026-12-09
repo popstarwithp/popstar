@@ -175,7 +175,7 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. With the fed heap the function itself is left out (below).
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -195,7 +195,13 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    // The function itself is a loop of `clwb` over the range, so that the
+    // console's card sees the CPU's writes in unified memory. Here the
+    // range went to the card buffer above, and the card's copies read
+    // title memory coherently: the write-back would only evict hot lines
+    // from the CPU's caches. (It returns the range's last byte, which its
+    // callers do not use.)
+    (address + len).saturating_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
