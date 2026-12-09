@@ -26,6 +26,9 @@ pub mod lookup;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lod;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod spatial;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -259,6 +262,7 @@ const GROUPS: &[Group] = &[
     ("alloc", 14, alloc::apply),
     ("lookup", 8, lookup::apply),
     ("lod", 2, lod::apply),
+    ("spatial", 2, spatial::apply),
     // GROUPS
 ];
 
@@ -405,6 +409,8 @@ mod tests {
             ("HASH_Murmur3LockedLookupPtr", lookup::MURMUR3_LOCKED_LOOKUP_PTR_RVA, lookup::MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE),
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
+            ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
+            ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
