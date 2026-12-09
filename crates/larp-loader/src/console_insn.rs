@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -79,9 +79,10 @@ enum Op {
     },
     /// The title's zeroing loop at `Rip`: `clzero` (64-bit address), `add rax,
     /// 40h`, `cmp rax, limit`, `jb` back to the `clzero`. `limit` is a general
-    /// register's number.
+    /// register's number; `jb` the address of the `jb`.
     ZeroLoop {
         limit: usize,
+        jb: u64,
     },
     Rdpru,
     /// `rdpid`, into the general register of this number.
@@ -162,9 +163,9 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
         Code::Clzeroq => match zero_loop(&mut decoder, ip) {
-            Tail::Loop { limit, end } => {
+            Tail::Loop { limit, jb, end } => {
                 return Decoded {
-                    op: Some(Op::ZeroLoop { limit }),
+                    op: Some(Op::ZeroLoop { limit, jb }),
                     next: end,
                     short: false,
                 };
@@ -227,18 +228,88 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         {
             Some(Op::Replaced)
         }
+        // What [`replace_loop`] and [`replace_wait`] put where a zeroing
+        // loop or a wait was, written by another thread after this one
+        // faulted on the old bytes.
+        Code::Jmp_rel32_64 if ins.len() == 5 && in_room(ins.near_branch_target()) => Some(Op::Replaced),
+        Code::Pause if bytes.starts_with(&MWAITX_NOW) => Some(Op::Replaced),
+        Code::Nop_rm32 if bytes.starts_with(&MONITORX_NOW) => Some(Op::Replaced),
         _ => None,
     };
     Decoded { op, next, short }
 }
 
+/// What replaces a `monitorx`: a 3-byte `nop`.
+const MONITORX_NOW: [u8; 3] = [0x0f, 0x1f, 0x00];
+/// What replaces an `mwaitx`: `pause` and a `nop`, the wait it is emulated as.
+const MWAITX_NOW: [u8; 3] = [0xf3, 0x90, 0x90];
+
+/// Where the zeroing loops' replacements are ([`ROOM_LEN`] bytes; 0 before
+/// the first, 1 when none could be had).
+static ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The room's bytes, in [`STUB_SLOT`]s.
+const ROOM_LEN: u64 = 256 << 10;
+/// One loop's replacement's bytes at most.
+const STUB_SLOT: u64 = 128;
+/// The slots of the room taken.
+static ROOM_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `at` lies in the zeroing loops' room.
+fn in_room(at: u64) -> bool {
+    let room = ROOM.load(std::sync::atomic::Ordering::Relaxed);
+    room > 1 && (room..room + ROOM_LEN).contains(&at)
+}
+
+/// `jmp rel32` at `at` to `to`, when within reach.
+fn jump(at: u64, to: u64) -> Option<[u8; 5]> {
+    let rel = i32::try_from((to as i64).wrapping_sub((at as i64).wrapping_add(5))).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xe9, a, b, c, d])
+}
+
+/// The replacement, at `stub`, of the zeroing loop whose `code` is at `at`
+/// with its `jb` at `jb` (the loop's bytes end at `jb`'s end): the line at
+/// RAX zeroed with eight plain stores (RCX kept), then the loop's own `add`
+/// and `cmp` as they are, a `jb` back to the stores and a jump to the
+/// instruction after the loop. The flags at its end are the loop's.
+fn loop_stub(at: u64, jb: u64, code: &[u8], stub: u64) -> Option<Vec<u8>> {
+    // The `clzero` (3 bytes) and the `add` and `cmp` (register and immediate
+    // operands only, so they run the same anywhere) up to the `jb`.
+    let [0x0f, 0x01, 0xfc, ..] = code else { return None };
+    let middle = code.get(3..usize::try_from(jb.checked_sub(at)?).ok()?)?;
+    let mut out = vec![
+        0x51, // push rcx
+        0x48, 0x89, 0xc1, // mov rcx, rax
+        0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+    ];
+    for k in 0..8u8 {
+        out.extend_from_slice(&[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+    }
+    out.push(0x59); // pop rcx
+    out.extend_from_slice(middle);
+    let back = i8::try_from(-(out.len() as i64 + 2)).ok()?;
+    out.extend_from_slice(&[0x72, back as u8]); // jb to the stores
+    let end = at + code.len() as u64;
+    out.extend_from_slice(&jump(stub + out.len() as u64, end)?);
+    (out.len() as u64 <= STUB_SLOT).then_some(out)
+}
+
+/// The aligned 16 bytes `word` with `new` put at `at`'s place in them.
+fn with_patch(word: u128, at: u64, new: &[u8]) -> Option<u128> {
+    let offset = (at & 15) as usize;
+    let mut bytes = word.to_le_bytes();
+    bytes.get_mut(offset..offset + new.len())?.copy_from_slice(new);
+    Some(u128::from_le_bytes(bytes))
+}
+
 /// What follows a `clzero`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
-    /// The zeroing loop, with its limit register's number and the address
-    /// after its `jb`.
+    /// The zeroing loop, with its limit register's number, the address of
+    /// its `jb` and the address after it.
     Loop {
         limit: usize,
+        jb: u64,
         end: u64,
     },
     Not,
@@ -286,6 +357,7 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
     if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) && jb.near_branch_target() == at {
         Tail::Loop {
             limit,
+            jb: jb.ip(),
             end: jb.next_ip(),
         }
     } else {
@@ -511,7 +583,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
-    if !unsafe { apply(ctx, op, decoded.next) } {
+    let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
+    // SAFETY: forwarded from the caller.
+    if !unsafe { apply(ctx, op, decoded.next, bytes.get(..len).unwrap_or(&[])) } {
         return 0;
     }
     let (name, bit) = op.kind();
@@ -533,13 +607,19 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     -1
 }
 
-/// Does `op`'s work on `ctx`, `next` the address after it. False when it
-/// cannot be done (memory that may not be written), `ctx` then unchanged.
+/// Does `op`'s work on `ctx`, `next` the address after it, `code` its bytes
+/// (the whole loop's for [`Op::ZeroLoop`]). False when it cannot be done
+/// (memory that may not be written), `ctx` then unchanged.
+///
+/// A zeroing loop or a wait is also replaced where it is, by code that does
+/// the same without the instruction ([`replace_loop`], [`replace_wait`]):
+/// this processor faults on it at every run otherwise, thousands of times a
+/// second.
 ///
 /// # Safety
 /// As [`emulate`].
 #[cfg(windows)]
-unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
     match op {
         Op::Clzero { addr32 } => {
             let address = if addr32 {
@@ -555,10 +635,13 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             // (lines are aligned, regions are whole pages).
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
-        Op::ZeroLoop { limit } => {
+        Op::ZeroLoop { limit, jb } => {
             let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
+            // SAFETY: the title's code, where the loop's `clzero` just
+            // faulted; this pass is still done here.
+            unsafe { replace_loop(ctx.Rip, jb, code) };
             // SAFETY: forwarded from the caller.
             return unsafe { zero(ctx, limit, next) };
         }
@@ -581,8 +664,16 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx | Op::Mwaitx => {
+            let now = if op == Op::Monitorx { MONITORX_NOW } else { MWAITX_NOW };
+            if let Ok(was) = <[u8; 3]>::try_from(code) {
+                // SAFETY: the title's code, where the instruction just faulted.
+                unsafe { replace(ctx.Rip, was, now) };
+            }
+            if op == Op::Mwaitx {
+                std::hint::spin_loop();
+            }
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -818,4 +909,216 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+/// Puts `new` over `was` at `at`, in one 16-byte compare-exchange of the
+/// aligned 16 bytes that hold it, so that a thread running the code sees
+/// the old bytes or the new, never a mix (one that faulted on the old finds
+/// the new and resumes: [`Op::Replaced`]). One thread replaces at a time, so
+/// that each gives the page back the protection it found. False where the
+/// bytes cross 16 aligned ones, are no longer `was`, or the page cannot be
+/// made writable: the code is as it was.
+///
+/// # Safety
+/// `N` bytes at `at` are code of the process.
+#[cfg(windows)]
+unsafe fn replace<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+    if (at & 15) as usize + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+        return false;
+    }
+    if REPLACING.swap(true, Acquire) {
+        return false;
+    }
+    let word = (at & !15) as *mut u128;
+    let here = (at & 15) as usize..(at & 15) as usize + N;
+    let mut old = 0;
+    // SAFETY: aligned 16 bytes of code in one page, made writable while
+    // they change and given their protection back.
+    let done = unsafe {
+        if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            false
+        } else {
+            let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
+            let done = loop {
+                let bytes = &now.to_le_bytes()[here.clone()];
+                if bytes == new {
+                    break true;
+                }
+                let Some(next) = (bytes == was).then(|| with_patch(now, at, &new)).flatten() else {
+                    break false;
+                };
+                let there = std::arch::x86_64::cmpxchg16b(word, now, next, SeqCst, SeqCst);
+                if there == now {
+                    break true;
+                }
+                now = there;
+            };
+            VirtualProtect(word.cast(), 16, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+            done
+        }
+    };
+    REPLACING.store(false, Release);
+    done
+}
+
+/// Replaces the zeroing loop at `at` (its `jb` at `jb`, its bytes `code`)
+/// with a jump to a [`loop_stub`] in the room near it, made at the first
+/// loop. A loop out of the room's reach, or once it is full, stays as it is
+/// and goes on being done by [`zero`].
+///
+/// # Safety
+/// `code` is the title's code at `at`.
+#[cfg(windows)]
+unsafe fn replace_loop(at: u64, jb: u64, code: &[u8]) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let Some(was) = code.first_chunk::<5>() else { return };
+    if (at & 15) + 5 > 16 {
+        return;
+    }
+    let room = match ROOM.load(Relaxed) {
+        0 => {
+            let made = near(at).unwrap_or(1);
+            match ROOM.compare_exchange(0, made, AcqRel, Relaxed) {
+                Ok(_) => made,
+                Err(there) => {
+                    if made > 1 {
+                        // SAFETY: ours, not handed out: another thread's room won.
+                        unsafe { VirtualFree(made as *mut _, 0, MEM_RELEASE) };
+                    }
+                    there
+                }
+            }
+        }
+        there => there,
+    };
+    if room <= 1 || jump(at, room).is_none() || jump(at, room + ROOM_LEN).is_none() {
+        return;
+    }
+    let offset = ROOM_TAKEN.fetch_add(STUB_SLOT, Relaxed);
+    if offset + STUB_SLOT > ROOM_LEN {
+        return;
+    }
+    let stub = room + offset;
+    let (Some(body), Some(to_stub)) = (loop_stub(at, jb, code, stub), jump(at, stub)) else {
+        return;
+    };
+    // SAFETY: a slot of our own room, written and flushed before any jump
+    // to it is.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
+        replace(at, *was, to_stub);
+    }
+}
+
+/// Executable memory within a `jmp rel32`'s reach of `at`, [`ROOM_LEN`]
+/// bytes, or none.
+#[cfg(windows)]
+fn near(at: u64) -> Option<u64> {
+    let at = at & !0xffff;
+    (0x10_0000..0x7000_0000u64)
+        .step_by(0x10_0000)
+        .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
+        .flatten()
+        .find_map(|place| {
+            // SAFETY: asks for free memory at that address; fails otherwise.
+            let got = unsafe {
+                VirtualAlloc(place as *const _, ROOM_LEN as usize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            } as u64;
+            (got != 0).then_some(got)
+        })
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    /// The title's loop: `clzero`, `add rax, 40h`, `cmp rax, rdx`, `jb`.
+    const LOOP: [u8; 12] = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
+
+    #[test]
+    fn the_loop_is_recognised_with_its_jb() {
+        let at = 0x1_4000_1000;
+        let d = classify(&LOOP, at);
+        assert_eq!(d.op, Some(Op::ZeroLoop { limit: 2, jb: at + 10 }));
+        assert_eq!(d.next, at + 12);
+    }
+
+    #[test]
+    fn the_stub_zeroes_the_line_and_keeps_the_loop() {
+        let (at, stub) = (0x1_4000_1000u64, 0x1_3ff0_0000u64);
+        let body = loop_stub(at, at + 10, &LOOP, stub).expect("a stub");
+        // RCX saved, the line's address made, eight stores, RCX back.
+        assert_eq!(&body[..8], &[0x51, 0x48, 0x89, 0xc1, 0x48, 0x83, 0xe1, 0xc0]);
+        assert_eq!(&body[8..16], &[0x48, 0xc7, 0x41, 0, 0, 0, 0, 0]);
+        assert_eq!(&body[64..72], &[0x48, 0xc7, 0x41, 56, 0, 0, 0, 0]);
+        assert_eq!(body[72], 0x59);
+        // The loop's own add and cmp, then jb back to the start.
+        assert_eq!(&body[73..80], &LOOP[3..10]);
+        assert_eq!(body[80], 0x72);
+        assert_eq!(82 + i64::from(body[81] as i8), 0);
+        // Then out to after the loop.
+        assert_eq!(body[82], 0xe9);
+        let rel = i32::from_le_bytes(body[83..87].try_into().unwrap());
+        assert_eq!((stub + 87).wrapping_add_signed(i64::from(rel)), at + 12);
+        assert!(body.len() as u64 <= STUB_SLOT);
+        // Not a loop's bytes: none.
+        assert!(loop_stub(at, at + 10, &[0x90; 12], stub).is_none());
+    }
+
+    #[test]
+    fn replacements_stay_inside_sixteen_aligned_bytes() {
+        let word = u128::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 0x0f, 0x01, 0xfb, 11, 12, 13, 14, 15, 16]);
+        let new = with_patch(word, 0x1007, &MWAITX_NOW).unwrap();
+        assert_eq!(new.to_le_bytes(), [1, 2, 3, 4, 5, 6, 7, 0xf3, 0x90, 0x90, 11, 12, 13, 14, 15, 16]);
+        assert!(with_patch(word, 0x100e, &MWAITX_NOW).is_none());
+    }
+
+    #[test]
+    fn a_replacement_found_on_a_fault_resumes_there() {
+        assert_eq!(classify(&MWAITX_NOW, 0x1000).op, Some(Op::Replaced));
+        assert_eq!(classify(&MONITORX_NOW, 0x1000).op, Some(Op::Replaced));
+        // A plain `pause` or `nop` the title has is not ours.
+        assert_eq!(classify(&[0xf3, 0x90, 0xc3], 0x1000).op, None);
+        assert_eq!(classify(&[0x0f, 0x1f, 0x40, 0x00], 0x1000).op, None);
+        // A jump outside the room is not ours either.
+        assert_eq!(classify(&[0xe9, 0, 0, 0, 0], 0x1000).op, None);
+    }
+
+    /// The stub run for real: the lines zeroed, RCX as before it, and
+    /// control back after the loop.
+    #[cfg(windows)]
+    #[test]
+    fn the_stub_runs_as_the_loop() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: memory of ours, written, run and freed here.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let (at, stub) = (mem as u64, mem as u64 + 0x100);
+            // entry(start, limit, probe): mov rax, rcx; push rbx; mov rbx, r8;
+            // mov rcx, rbx; jmp at. RDX, the loop's limit, is the second argument.
+            let entry = mem.add(0x800);
+            let code: [u8; 15] = [0x48, 0x89, 0xc8, 0x53, 0x4c, 0x89, 0xc3, 0x48, 0x89, 0xd9, 0xe9, 0, 0, 0, 0];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), entry, code.len());
+            let rel = (at as i64 - (entry as i64 + 15)) as i32;
+            std::ptr::copy_nonoverlapping(rel.to_le_bytes().as_ptr(), entry.add(11), 4);
+            // at: the jump to the stub, as replaced; at+12, after the loop:
+            // mov rax, rcx; pop rbx; ret.
+            std::ptr::copy_nonoverlapping(jump(at, stub).unwrap().as_ptr(), mem, 5);
+            std::ptr::copy_nonoverlapping([0x48, 0x89, 0xc8, 0x5b, 0xc3].as_ptr(), mem.add(12), 5);
+            let body = loop_stub(at, at + 10, &LOOP, stub).unwrap();
+            std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+            let mut buf = vec![0xaau8; 64 * 6];
+            let base = (buf.as_mut_ptr() as u64 + 63) & !63;
+            let f: extern "win64" fn(u64, u64, u64) -> u64 = std::mem::transmute(entry);
+            assert_eq!(f(base + 5, base + 4 * 64, 0x1234_5678), 0x1234_5678, "rcx kept");
+            let off = (base - buf.as_ptr() as u64) as usize;
+            assert!(buf[off..off + 4 * 64].iter().all(|&b| b == 0), "4 lines zeroed");
+            assert!(buf[off + 4 * 64..off + 5 * 64].iter().all(|&b| b == 0xaa), "the next untouched");
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
 }
