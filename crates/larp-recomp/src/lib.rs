@@ -23,6 +23,9 @@ pub mod alloc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod lod;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -255,6 +258,7 @@ const GROUPS: &[Group] = &[
     ("sync", 13, sync::apply),
     ("alloc", 14, alloc::apply),
     ("lookup", 8, lookup::apply),
+    ("lod", 2, lod::apply),
     // GROUPS
 ];
 
@@ -399,6 +403,8 @@ mod tests {
             ("HASH_FindKeyInChainedTables", lookup::FIND_KEY_IN_CHAINED_TABLES_RVA, lookup::FIND_KEY_IN_CHAINED_TABLES_PROLOGUE),
             ("HASH_Murmur3LookupU16", lookup::MURMUR3_LOOKUP_U16_RVA, lookup::MURMUR3_LOOKUP_U16_PROLOGUE),
             ("HASH_Murmur3LockedLookupPtr", lookup::MURMUR3_LOCKED_LOOKUP_PTR_RVA, lookup::MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE),
+            ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
+            ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
