@@ -1725,7 +1725,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = KEPT_FLOOR.min(self.limit);
+        while drops_more(free, asked, self.kept_bytes, floor) {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -1765,6 +1766,17 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
+/// What kept mip levels stay kept when the card is over its budget (or the
+/// whole limit, when that is lower): dropping every one only has them
+/// streamed again at once, while under the budget the floor changes nothing.
+const KEPT_FLOOR: u64 = 384 << 20;
+
+/// Whether one more kept level is dropped to make room: while what is free
+/// is less than `asked` and more than `floor` is kept.
+fn drops_more(free: u64, asked: u64, kept: u64, floor: u64) -> bool {
+    free < asked && kept > floor
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1784,7 +1796,19 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{KEPT_FLOOR, drops_more, kept_limit, parse_kept_cap};
+
+    #[test]
+    fn over_budget_trimming_stops_at_the_floor() {
+        // Short of room, with more than the floor kept: drop.
+        assert!(drops_more(10, 20, KEPT_FLOOR + 1, KEPT_FLOOR));
+        // At the floor: keep, however short of room.
+        assert!(!drops_more(0, u64::MAX, KEPT_FLOOR, KEPT_FLOOR));
+        // Room enough: keep.
+        assert!(!drops_more(20, 20, u64::MAX, 0));
+        // A limit under the floor is the floor (the caller takes the lower).
+        assert!(drops_more(0, 1, 2, KEPT_FLOOR.min(1)));
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
