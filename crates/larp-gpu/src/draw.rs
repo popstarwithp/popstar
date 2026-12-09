@@ -26,7 +26,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Root {
     #[default]
     None,
@@ -502,6 +502,67 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Moved when a constant the title set changes value (graphics, compute).
+    consts_gen: [u64; 2],
+    /// What the last bind of each kind (graphics, compute) rested on: a
+    /// bind that finds all of it as it was sets the constants alone
+    /// ([`BindCache`]).
+    bind_cache: [BindCache; 2],
+}
+
+/// What a bind rested on, beside the title's own set calls (which empty
+/// it): the pipeline, root signature, heaps and quad pixels, the host list
+/// and its refreshes and texture writes, the counts of changes to staged
+/// slots, opened buffers and persistent tables, the frame, and the
+/// constants as last sent. For pipelines that read no title memory by
+/// address, no structures and no table by index
+/// ([`HostPipeline::binds_by_constants`]): with all of it as it was, every
+/// root argument but the constants is still set on the host list and
+/// still reads what it read. From the REA work in LarpCeption
+/// (larpalpatin/LarpCeption, `crates/larp-gpu/src/draw.rs`).
+#[derive(Default)]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+struct BindCache {
+    valid: bool,
+    pso: usize,
+    root: usize,
+    heaps: [usize; 2],
+    quad_bits: u32,
+    at: BindAt,
+    consts_gen: u64,
+    /// The user data each stage was last sent.
+    values: [Vec<u32>; 2],
+}
+
+/// The counts a [`BindCache`] rests on, read before a bind and after it.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct BindAt {
+    list: u64,
+    refresh: (u64, u64),
+    texture_writes: u64,
+    live: u64,
+    moved: u64,
+    opened: u64,
+    seq: u64,
+    tables: u64,
+    frame: u64,
+}
+
+impl BindAt {
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn now(list: &HostList, live: u64) -> Self {
+        Self {
+            list: list.id(),
+            refresh: list.refresh_key(),
+            texture_writes: list.texture_writes(),
+            live,
+            moved: crate::descriptor::stage::moved(),
+            opened: crate::bufobj::opened(),
+            seq: crate::descriptor::stage::seq(),
+            tables: crate::tablefill::any_writes(),
+            frame: crate::frame::current(),
+        }
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -829,6 +890,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.unbind();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2274,6 +2336,52 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     first..new.len() - tail
 }
 #[cfg(test)]
+mod bind_cache_tests {
+    use super::State;
+
+    fn primed() -> State {
+        let mut state = State::default();
+        for c in &mut state.bind_cache {
+            c.valid = true;
+        }
+        state
+    }
+
+    #[test]
+    fn constants_move_their_count_only_when_their_values_change() {
+        let mut state = primed();
+        state.set_constants(false, 0, &[1, 2], 0);
+        // A slot that held no constants is a new root argument.
+        assert!(!state.bind_cache[0].valid);
+        assert!(state.bind_cache[1].valid);
+        let moved = state.consts_gen[0];
+        state.bind_cache[0].valid = true;
+        state.set_constants(false, 0, &[1, 2], 0);
+        assert_eq!(state.consts_gen[0], moved);
+        state.set_constants(false, 0, &[3], 1);
+        assert_eq!(state.consts_gen[0], moved.wrapping_add(1));
+        // Constants alone leave what the bind rested on standing.
+        assert!(state.bind_cache[0].valid);
+        assert_eq!(state.consts_gen[1], 0);
+    }
+
+    #[test]
+    fn root_views_and_pipelines_unbind_only_when_they_change() {
+        let mut state = primed();
+        state.set_view(true, 2, 0x1000, 64);
+        assert!(!state.bind_cache[1].valid);
+        assert!(state.bind_cache[0].valid);
+        state.bind_cache[1].valid = true;
+        state.set_view(true, 2, 0x1000, 64);
+        assert!(state.bind_cache[1].valid);
+        state.set_pipeline(std::ptr::null_mut());
+        assert!(state.bind_cache[1].valid, "the same pipeline set again");
+        state.set_pipeline(0x40 as _);
+        assert!(!state.bind_cache[0].valid && !state.bind_cache[1].valid);
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -2448,6 +2556,8 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            consts_gen,
+            bind_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2518,6 +2628,10 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *consts_gen = [0; 2];
+        for c in bind_cache {
+            c.valid = false;
+        }
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2525,6 +2639,7 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.unbind();
         }
     }
 
@@ -2573,6 +2688,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize || self.quad_mask.is_some() {
+            self.unbind();
+        }
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -2591,6 +2709,9 @@ impl State {
     /// next pipeline set. (The order of the four is inferred from the
     /// hardware's layout of these masks, not read in code.)
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        if self.quad_mask != Some(mask) {
+            self.unbind();
+        }
         self.quad_mask = Some(mask);
         self.quad_classed = None;
         #[cfg(feature = "diagnostics")]
@@ -2698,13 +2819,17 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.heap_tables = Default::default();
+        let mut next = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
+        }
+        if self.heaps != next {
+            self.heaps = next;
+            self.heap_tables = Default::default();
+            self.unbind();
         }
     }
 
@@ -2732,32 +2857,100 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        let mut changed = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        } else {
+            changed = false;
         }
-        set(self.roots(compute), slot, Root::Table(handle));
+        let roots = self.roots(compute);
+        changed |= roots.get(s) != Some(&Root::Table(handle));
+        set(roots, slot, Root::Table(handle));
+        if changed {
+            self.bind_cache[usize::from(compute)].valid = false;
+        }
+    }
+
+    /// What the last binds rested on is not known to stand ([`BindCache`]).
+    fn unbind(&mut self) {
+        for c in &mut self.bind_cache {
+            c.valid = false;
+        }
+    }
+
+    /// Whether the bind of `p` (of kind `k`) finds all its last bind rested
+    /// on as it was ([`BindCache`]).
+    #[cfg(not(feature = "diagnostics"))]
+    fn binds_as_before(&self, list: &HostList, p: &HostPipeline, k: usize) -> bool {
+        let c = &self.bind_cache[k];
+        let (pso, root) = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
+        c.valid
+            && (c.pso, c.root, c.heaps, c.quad_bits) == (pso, root, self.heaps, self.quad_bits)
+            && (self.host_pipeline, self.host_roots[k], self.host_heaps) == (pso, root, self.heaps)
+            && c.at == BindAt::now(list, self.live.serial())
+    }
+
+    /// After [`Self::binds_as_before`]: the constants the title set since,
+    /// into the user data each stage was last sent (the rest of it stands).
+    #[cfg(not(feature = "diagnostics"))]
+    fn constants_again(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
+        let k = usize::from(compute);
+        if self.bind_cache[k].consts_gen == self.consts_gen[k] {
+            return;
+        }
+        for (i, stage) in p.stages.iter().enumerate() {
+            let Some((param, _)) = stage.user_data else { continue };
+            let mut values = std::mem::take(&mut self.bind_cache[k].values[i]);
+            for u in stage.translated().host.user_data.iter().filter(|u| u.root == RootType::Constants) {
+                if let Some(v) = values.get_mut(u.index as usize) {
+                    *v = self.user_value(compute, u.slot, u.root, u.dword);
+                }
+            }
+            // SAFETY: an open list with the pipeline's root signature set;
+            // `values` is the whole parameter, as last sent.
+            unsafe { self.sent.constants(list, compute, param, &values) };
+            self.bind_cache[k].values[i] = values;
+        }
+        self.bind_cache[k].consts_gen = self.consts_gen[k];
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        set(self.roots(compute), slot, Root::View(address, size));
+        let roots = self.roots(compute);
+        let view = Root::View(address, size);
+        if roots.get(slot as usize) != Some(&view) {
+            set(roots, slot, view);
+            self.bind_cache[usize::from(compute)].valid = false;
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        let k = usize::from(compute);
         let roots = self.roots(compute);
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
+        let was_other = !matches!(roots.get(s), Some(Root::Constants(_)));
+        if was_other {
             set(roots, slot, Root::Constants(Vec::new()));
         }
+        let mut changed = false;
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
+            let (start, end) = (offset as usize, offset as usize + values.len());
             if c.len() < end {
                 c.resize(end, 0);
             }
-            c[offset as usize..end].copy_from_slice(values);
+            if c[start..end] != *values {
+                c[start..end].copy_from_slice(values);
+                changed = true;
+            }
+        }
+        if was_other {
+            self.bind_cache[k].valid = false;
+        }
+        if changed {
+            self.consts_gen[k] = self.consts_gen[k].wrapping_add(1);
         }
     }
 
@@ -2787,6 +2980,7 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        self.unbind();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -2965,6 +3159,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.bind_cache[1].valid = false;
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -2994,6 +3189,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.unbind();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3378,6 +3574,19 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        // Nothing it rests on moved since the last bind of its kind: the
+        // constants alone may be new ([`BindCache`]).
+        let k = usize::from(compute);
+        #[cfg(not(feature = "diagnostics"))]
+        let by_constants = p.binds_by_constants();
+        #[cfg(not(feature = "diagnostics"))]
+        if by_constants && self.binds_as_before(list, p, k) {
+            self.constants_again(list, p, compute);
+            return true;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let before = by_constants.then(|| BindAt::now(list, self.live.serial()));
+        self.bind_cache[k].valid = false;
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3425,7 +3634,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
-        for stage in &p.stages {
+        for (stage_index, stage) in p.stages.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            let _ = stage_index;
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3527,6 +3738,12 @@ impl State {
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
+                #[cfg(not(feature = "diagnostics"))]
+                if by_constants {
+                    let kept = &mut self.bind_cache[k].values[stage_index];
+                    kept.clear();
+                    kept.extend_from_slice(&values);
+                }
                 self.scratch.values = values;
             }
             self.scratch.made = made;
@@ -3676,6 +3893,16 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(before) = before
+            && before == BindAt::now(list, self.live.serial())
+        {
+            // (Not when something it rests on moved during the bind: a copy
+            // made, a slot staged.)
+            let c = &mut self.bind_cache[k];
+            (c.pso, c.root, c.heaps, c.quad_bits) = (p.pso.as_raw() as usize, p.root.as_raw() as usize, self.heaps, self.quad_bits);
+            (c.at, c.consts_gen, c.valid) = (before, self.consts_gen[k], true);
         }
         true
     }

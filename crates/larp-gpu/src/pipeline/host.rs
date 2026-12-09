@@ -640,6 +640,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Whether a bind of it reads no title memory by address, no ray-tracing
+    /// structure and no table by an index the shader computes: what it binds
+    /// then rests only on what `crate::draw`'s `BindCache` keeps, and a bind
+    /// that finds that as it was may send the constants alone.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn binds_by_constants(&self) -> bool {
+        self.stages.len() <= 2
+            && self.stages.iter().all(|s| {
+                !s.plan.memory
+                    && !s.plan.structures
+                    && !s.heap_structures
+                    && !s.walks_listed
+                    && s.plan.tables.iter().all(|t| t.indexed.is_empty())
+            })
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
