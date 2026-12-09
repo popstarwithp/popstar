@@ -8139,12 +8139,20 @@ impl Host {
                 retired_shadows.push(send.copy);
             }
             if let Some((queued, _buffer)) = heap {
+                // Buffers placed over the title's pages: held once each, their
+                // bytes not upload memory.
+                let mut placed: Vec<ID3D12Resource> = Vec::new();
                 for q in queued {
-                    if q.arena.is_none() {
+                    if q.in_place {
+                        if !placed.contains(&q.buffer) {
+                            placed.push(q.buffer);
+                        }
+                    } else if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
+                retired_up.extend(placed);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));

@@ -197,6 +197,9 @@ pub(crate) struct Queued {
     /// cut from an announcing thread's chunk, which the chunk counts for
     /// ([`Feed::chunks`]).
     pieces: u32,
+    /// `buffer` is a buffer placed over the title's own pages
+    /// ([`crate::inplace`]): no upload memory, nothing taken.
+    pub(crate) in_place: bool,
 }
 
 /// Upload memory an announcing thread takes at once for its next copies
@@ -492,7 +495,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, in_place: false });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -564,7 +567,7 @@ impl Feed {
                 if self.queued.is_empty() {
                     QUEUED.store(true, Ordering::Release);
                 }
-                self.queued.push(Queued { buffer, offset: tail.offset + begin, arena: Some(tail.arena), at, len, pieces: 0 });
+                self.queued.push(Queued { buffer, offset: tail.offset + begin, arena: Some(tail.arena), at, len, pieces: 0, in_place: false });
                 // SAFETY: inside the thread's chunk.
                 return Ok(Take { src: from, dst: unsafe { tail.data.add(begin as usize) }, len: len as usize, gap: 0 });
             }
@@ -586,6 +589,32 @@ impl Feed {
             return Ok(None);
         }
         Ok(Some(taken))
+    }
+
+    /// Title bytes `[from, to)` of the heap queued as copies read in place
+    /// from `sources` ([`crate::inplace::sources`], which cover them): no
+    /// upload memory, no bytes taken.
+    fn queue_in_place(&mut self, start: usize, from: usize, to: usize, sources: &[crate::inplace::Source]) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+        }
+        if self.queued.is_empty() {
+            QUEUED.store(true, Ordering::Release);
+        }
+        for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
+            let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
+            self.queued.push(Queued {
+                buffer: s.buffer.clone(),
+                offset: s.offset + (lo - s.at) as u64,
+                arena: None,
+                at: (lo - start) as u64,
+                len: (hi - lo) as u64,
+                pieces: 0,
+                in_place: true,
+            });
+        }
+        crate::inplace::counted((to - from) as u64);
     }
 
     /// Whether title memory `[from, to)` meets one of the card's own ranges.
@@ -849,6 +878,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // A cache write-back or transient release whose bytes all lie in
+    // sections the card reads in place: copied from there, no upload
+    // memory. Found before the feed's lock is taken (heaps and buffers may
+    // be made).
+    let mut sources: Vec<crate::inplace::Source> = Vec::new();
+    let in_place = (stop != 0
+        && matches!(event, Event::WriteBack | Event::TransientRelease)
+        && crate::inplace::sources(address.max(start), end.min(stop) - address.max(start), &mut sources)
+        && !sources.is_empty())
+    .then_some(sources);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -878,6 +917,17 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
+                if let Some(sources) = &in_place {
+                    feed.queue_in_place(start, a, b, sources);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
+                    }
+                    continue;
+                }
                 match feed.queue(start, a, b, &mut made) {
                     Ok(taken) => {
                         match (&takes.0, taken) {
@@ -1897,6 +1947,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    crate::inplace::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -2043,11 +2094,20 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         .collect();
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
+    // queue ran behind the copy); an arena's piece by its arena; a buffer
+    // placed over the title's pages once, however many copies read it.
+    let mut placed: Vec<ID3D12Resource> = Vec::new();
     for q in queued {
-        if q.arena.is_none() {
+        if q.in_place {
+            if !placed.contains(&q.buffer) {
+                placed.push(q.buffer);
+            }
+        } else if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+    if !placed.is_empty() {
+        crate::host::retire(placed);
     }
 }
 

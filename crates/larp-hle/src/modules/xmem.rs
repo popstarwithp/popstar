@@ -850,6 +850,8 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // The card's heap and buffers over it go first.
+        larp_gpu::inplace::section_gone(self.0 as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -1055,6 +1057,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
+    larp_gpu::inplace::section_made(handle as usize, size as u64, whole);
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
