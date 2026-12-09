@@ -44,7 +44,10 @@
 //! seen refuses or ends the fly at once. Blocking the damage itself is not
 //! built: the health and damage-proof fields are not located in this exe.
 //!
-//! Unset (or not `1`): [`install`] returns at once, no thread, no hook; the
+//! `LARP_DRIVE_BENCH=look`: the same start, then a few fixed views at noon
+//! and at night saved as screenshots in place of the fly (`look`).
+//!
+//! Unset (or not `1` or `look`): [`install`] returns at once, no thread, no hook; the
 //! input poll's [`pad_hold`] is one relaxed load.
 //!
 //! Title addresses (Ghidra, image base 0x140000000; the image as mapped is
@@ -57,6 +60,7 @@
 //! before each use and every 60 frames during the fly. The clock: `i32`
 //! hour, minute, second at 0x14ab5cdd0, its advance interval at 0x147f028e4.
 
+mod look;
 mod titlecalls;
 
 use std::collections::VecDeque;
@@ -133,10 +137,15 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// `LARP_DRIVE_BENCH=1`. Read once.
+/// `LARP_DRIVE_BENCH=1` (or `look`). Read once.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| var("LARP_DRIVE_BENCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| var("LARP_DRIVE_BENCH").is_some_and(|v| v == "1" || v == "look"))
+}
+
+/// `LARP_DRIVE_BENCH=look`: the look bench ([`look`]) in place of the fly.
+fn look_bench() -> bool {
+    var("LARP_DRIVE_BENCH").is_some_and(|v| v == "look")
 }
 
 /// The run's settings, from the switches.
@@ -417,6 +426,10 @@ fn drive(plan: &Plan, log: &TpLog) -> Result<String, String> {
     for i in 1..=(plan.settle_s / 5).max(1) {
         sleep(Duration::from_secs(5));
         press(if i % 2 == 1 { Key::W } else { Key::S }, Duration::from_millis(120));
+    }
+    if look_bench() {
+        let dir = plan.dir.as_deref().ok_or("STOP: the look bench has no folder for its pictures (LARP_DRIVE_DIR)")?;
+        return look::look_around(dir, log);
     }
     let fly_plan = FlyPlan { speed: plan.speed, step: plan.step, up: plan.up, laps: plan.laps, guard: plan.god };
     let (shared, reporter) = match fly_start(&route, fly_plan, start, plan.dir.clone(), log.dir.clone()) {
