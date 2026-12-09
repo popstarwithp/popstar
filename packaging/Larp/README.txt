@@ -1,7 +1,7 @@
 popstar {VERSION} ({COMMIT}) - Windows - GPL-3.0-or-later
 ==========================================================
 
-popstar is Popstar's fork of LarpCity (https://github.com/larpcity/larp).
+popstar is a fork of LarpCity (https://github.com/larpcity/larp).
 It is NOT an official LarpCity build. Source: https://github.com/popstarwithp/popstar/tree/{COMMIT}
 What changed: CHANGELOG.md. Highlights and performance: RELEASE_NOTES.md. Credits: README.md.
 

@@ -1,6 +1,6 @@
 # popstar 2026.12.09
 
-The first release of **popstar**, Popstar's fork of [LarpCity](https://github.com/larpcity/larp).
+The first release of **popstar**, a fork of [LarpCity](https://github.com/larpcity/larp).
 It is not an official LarpCity build. The package contains no game files: you need your own copy of
 the game.
 
@@ -33,7 +33,7 @@ Test PC: Intel i9-9900K, NVIDIA RTX 5070 12 GB, 2560x1440 with DLSS Balanced, fr
 | build | average fps | median frame | 1 % slowest frames (p99) |
 |---|---|---|---|
 | LarpCity main, unmodified (9b3d8db, measured 8 Dec) | 19.4 | — | — |
-| LarpCity main 4cca837 with Popstar's audio and heap fixes | 20.1 | 47.2 ms | 86.8 ms |
+| LarpCity main 4cca837 with this fork's audio and heap fixes | 20.1 | 47.2 ms | 86.8 ms |
 | **popstar 2026.12.09** | **26.9–27.2** | **35.8 ms** | **53–60 ms** |
 
 That is about **+35–40 %** average fps over unmodified LarpCity, with the slowest frames about a third
@@ -61,8 +61,7 @@ How to read this:
 ## Credits
 
 The performance work was mostly ported from REA's
-[LarpCeption](https://github.com/larpalpatin/LarpCeption). The audio and heap fixes are Popstar's own,
-first written in Popstar's earlier fork. Fixes from LarpCity's contributors keep their authors. Full
-list: `CHANGELOG.md` and `README.md`.
+[LarpCeption](https://github.com/larpalpatin/LarpCeption). The audio and heap fixes are this fork's own.
+Fixes from LarpCity's contributors keep their authors. Full list: `CHANGELOG.md` and `README.md`.
 
 Licence: GPL-3.0-or-later. Source: https://github.com/popstarwithp/popstar
