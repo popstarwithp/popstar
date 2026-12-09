@@ -1,3 +1,34 @@
+# popstar 2026.12.09.1
+
+A patch release. Everyone on 2026.12.09 should update.
+
+## What it fixes
+
+- **Audio micro-stutters when many sounds play at once.** 2026.12.09 had a regression: with the
+  engine revving, the radio on and a crash into bushes or cars, while below the frame-rate target,
+  the sound could stutter briefly. A ported thread-priority change had moved the game's audio mixer
+  down to normal priority, so the busy render threads could keep it waiting. The mixer now keeps the
+  top priority it asks for, as it did before that change. In a test drive with the fix, the
+  stutters could no longer be heard.
+
+The 2026.12.09 notes below say "no more crackling or drop-outs when the CPU is busy". That was not true
+for 2026.12.09 under heavy load; it is for 2026.12.09.1.
+
+## Frame rate
+
+One benchmark lap on the same test PC and route: **26.7 fps**, median frame 36.8 ms, 1 % slowest
+frames 52.7 ms. 2026.12.09 measured 26.9–27.2 fps, 35.8 ms and 53–60 ms. A single lap varies by about
+±1 fps, so no change can be seen.
+
+## Install
+
+Same as 2026.12.09 below. Coming from 2026.12.09: extract to a new folder and run
+`update-from-old-folder.cmd` with **Copy**, or replace `bin\larp.exe` in your current folder.
+
+## Known issues
+
+Unchanged; see below.
+
 # popstar 2026.12.09
 
 The first release of **popstar**, a fork of [LarpCity](https://github.com/larpcity/larp).

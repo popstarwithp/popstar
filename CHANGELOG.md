@@ -3,6 +3,21 @@
 popstar is a fork of [larpcity/larp](https://github.com/larpcity/larp). Each release lists what
 changed since the one before; the first lists everything since the fork's upstream base.
 
+## popstar 2026.12.09.1
+
+Patch release.
+
+- **Fixed: audio micro-stutters when many sounds play at once under CPU load** (an engine revving
+  with the radio on and a crash, below the frame-rate target). The thread-priority port in 2026.12.09
+  had lowered the game's audio mixer from time-critical to normal, below the raised render threads;
+  it now keeps time-critical. Found with a 232 s test drive in which the mixer, at normal priority,
+  was ready but waiting for a processor in 6.7 % of samples, against 0.1 to 0.4 % for every
+  higher-priority thread; with the fix the stutters were no longer heard. (Mixer passes more than
+  32 ms apart came at about the same rate before and after, 36 in 232 s and 12 in 75 s, so that
+  count does not measure what was heard.)
+- **Packaging:** `packaging/make-release.ps1` builds the release itself with the builder's folders
+  remapped out of `larp.exe`, and leaves the pdb out of the zip.
+
 ## popstar 2026.12.09
 
 First release. Based on larpcity/larp commit 4cca837, with the changes below.
