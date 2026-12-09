@@ -1686,6 +1686,26 @@ struct Picked {
     entry: Option<u32>,
 }
 
+impl Picked {
+    /// Whether two picks (or none) are the same: the same copy (by identity)
+    /// over the same range, the same watch and the same entry.
+    fn same(a: Option<&Picked>, b: Option<&Picked>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.watch == b.watch
+                    && a.entry == b.entry
+                    && match (&a.copy, &b.copy) {
+                        (None, None) => true,
+                        (Some((sa, fa, ta)), Some((sb, fb, tb))) => std::sync::Arc::ptr_eq(sa, sb) && fa == fb && ta == tb,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1842,6 +1862,18 @@ impl Picks {
             self.spans_changed = false;
         }
         self.span_list.clone()
+    }
+
+    /// Makes `now` what `slot` picks: taken and put again only when it
+    /// differs from what the slot picked, as most looks find it unchanged.
+    fn replace(&mut self, slot: u32, now: Option<Picked>) {
+        if Picked::same(self.slots.get(&slot), now.as_ref()) {
+            return;
+        }
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
     }
 
     fn take(&mut self, slot: u32) -> Option<Picked> {
@@ -3973,7 +4005,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4016,20 +4047,20 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let before = picks.slots.get(&index)
+                && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
                 });
                 let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
                 });
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
@@ -4047,8 +4078,8 @@ impl State {
                         tracing::warn!(
                             slot = index,
                             found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            watched = ?before.map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                            entry = ?before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -4056,9 +4087,7 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
+            picks.replace(index, now);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -8118,5 +8147,40 @@ mod watches_tests {
             asked.sort_unstable();
             assert_eq!(found, asked, "round {round}");
         }
+    }
+}
+#[cfg(test)]
+mod picks_replace_tests {
+    use super::{Picked, Picks};
+
+    fn pick(watch: (u64, u64), entry: Option<u32>) -> Picked {
+        Picked { copy: None, watch, entry }
+    }
+
+    /// A slot looked at again keeps its pick when unchanged and has it
+    /// replaced (its entry and watch indexed anew) when changed or gone.
+    #[test]
+    fn a_slot_is_replaced_only_when_its_pick_changes() {
+        assert!(Picked::same(None, None));
+        assert!(Picked::same(Some(&pick((0, 8), Some(1))), Some(&pick((0, 8), Some(1)))));
+        assert!(!Picked::same(Some(&pick((0, 8), Some(1))), Some(&pick((0, 8), Some(2)))));
+        assert!(!Picked::same(Some(&pick((0, 8), None)), Some(&pick((0, 16), None))));
+        assert!(!Picked::same(None, Some(&pick((0, 8), None))));
+
+        let mut picks = Picks::default();
+        picks.replace(3, Some(pick((0, 8), Some(1))));
+        assert!(picks.by_entry.contains(&(1, 3)));
+        picks.replace(3, Some(pick((0, 8), Some(1))));
+        assert_eq!(picks.slots.len(), 1);
+        picks.replace(3, Some(pick((0, 8), Some(2))));
+        assert!(!picks.by_entry.contains(&(1, 3)) && picks.by_entry.contains(&(2, 3)));
+        let mut found = Vec::new();
+        picks.by_watch.meeting(&[(0, 4)], &mut found);
+        assert_eq!(found, [3]);
+        picks.replace(3, None);
+        assert!(picks.slots.is_empty() && picks.by_entry.is_empty());
+        found.clear();
+        picks.by_watch.meeting(&[(0, 4)], &mut found);
+        assert!(found.is_empty());
     }
 }
