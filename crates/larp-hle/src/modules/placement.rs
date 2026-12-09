@@ -426,6 +426,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let (asked_start, asked_parameter) = (start, parameter);
     let (start, parameter, wrapped) = if start.is_null() {
         (start, parameter, None)
     } else {
@@ -441,6 +442,7 @@ pub extern "system" fn CreateThread(
             // SAFETY: no thread was made to take it.
             drop(unsafe { Box::from_raw(wrapped) });
         }
+        note_entry(thread, asked_start, asked_parameter);
         thread
     };
     if bound_to().is_none() {
@@ -608,6 +610,91 @@ fn keeps_boost(disable: i32) -> bool {
     disable != 0
 }
 
+/// The known build (`run`'s image hash): its thread-start trampoline
+/// (`title+0x2215ea0`), whose parameter block begins with the thread's real
+/// entry, and that trampoline's first bytes.
+const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const THREAD_START: usize = 0x221_5ea0;
+const THREAD_START_BYTES: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+
+/// The real entries (from the image's start) of the known build's threads
+/// whose priorities are changed ([`adjusted`]).
+const SUBRENDER: usize = 0x43c_4140;
+const RENDER: [usize; 2] = [0x23c_efb0, 0x23c_efe0];
+/// The job workers' and the audio mixer's entry.
+const WORKERS: usize = 0x221_c1f0;
+
+/// The title's thread-start trampoline, on the known build; 0 elsewhere.
+static TRAMPOLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// By thread id: the real entry of a thread the title made through its
+/// trampoline, from the image's start.
+static ENTRIES: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
+
+/// The title image is `base`, of hash `blake3_hex`: on the known build, its
+/// threads' priorities are changed where the console's would invert on a PC
+/// ([`SetThreadPriority`]).
+pub fn know_build(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
+        return;
+    }
+    // SAFETY: inside the mapped image.
+    let found = unsafe { std::slice::from_raw_parts((base + THREAD_START) as *const u8, THREAD_START_BYTES.len()) };
+    if found != THREAD_START_BYTES {
+        tracing::warn!("thread priorities: the thread-start trampoline is not as expected; priorities left as asked");
+        return;
+    }
+    TRAMPOLINE.store(base + THREAD_START, Relaxed);
+}
+
+/// A thread the title made: if through its trampoline, its real entry is
+/// kept for [`SetThreadPriority`].
+fn note_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+    let trampoline = TRAMPOLINE.load(Relaxed);
+    if trampoline == 0 || start as usize != trampoline || thread.is_null() || parameter.is_null() {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else { return };
+    // SAFETY: the trampoline's parameter block, which begins with the real entry.
+    let entry = unsafe { (parameter as *const usize).read_unaligned() };
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    if id != 0 {
+        ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, entry.wrapping_sub(base));
+    }
+}
+
+/// The priority a thread of the known build with real entry `entry` gets
+/// when the title asks `priority`. The console's priorities invert on an
+/// 8-core PC: the render thread and the subrender recording workers go to
+/// highest (+2); the job workers (+2) and the audio mixer (time-critical,
+/// +15), pure CPU work, go to normal, below them.
+fn adjusted(entry: usize, priority: i32) -> i32 {
+    match entry {
+        SUBRENDER if priority < 2 => 2,
+        e if RENDER.contains(&e) && priority < 2 => 2,
+        WORKERS if priority == 15 || priority == 2 => 0,
+        _ => priority,
+    }
+}
+
+/// The title's `SetThreadPriority`: [`adjusted`] for its own threads on
+/// the known build.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let mut now = priority;
+    if TRAMPOLINE.load(Relaxed) != 0 {
+        let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        let entry = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).copied());
+        if let Some(entry) = entry {
+            now = adjusted(entry, priority);
+            if now != priority {
+                tracing::debug!(entry = format_args!("title+{entry:#x}"), from = priority, to = now, "thread priorities: changed for the PC");
+            }
+        }
+    }
+    set(thread, now)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -622,6 +709,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadAffinityMask),
             hle_export!(CreateThread),
             hle_export!(SetProcessPriorityBoost),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -793,5 +881,24 @@ mod tests {
         let mut after = 0;
         assert!(get(process, &mut after) != 0);
         assert_eq!(after, before, "the boost setting changed");
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{RENDER, SUBRENDER, WORKERS, adjusted};
+
+    #[test]
+    fn render_threads_go_up_and_cpu_workers_down() {
+        assert_eq!(adjusted(SUBRENDER, 0), 2);
+        assert_eq!(adjusted(SUBRENDER, 2), 2);
+        assert_eq!(adjusted(SUBRENDER, 15), 15);
+        for render in RENDER {
+            assert_eq!(adjusted(render, 1), 2);
+        }
+        assert_eq!(adjusted(WORKERS, 15), 0);
+        assert_eq!(adjusted(WORKERS, 2), 0);
+        assert_eq!(adjusted(WORKERS, -1), -1);
+        assert_eq!(adjusted(0x1234, 1), 1);
     }
 }

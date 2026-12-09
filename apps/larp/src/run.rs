@@ -239,6 +239,7 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    larp_hle::modules::placement::know_build(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
