@@ -1710,6 +1710,11 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
+    /// Each copy's span as the pass refreshes it, made again from `spans`
+    /// only after a pass that changed them (`spans_changed`): most passes
+    /// change none, and making it is a walk over some 6,000 copies.
+    span_list: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    spans_changed: bool,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1824,6 +1829,21 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl Picks {
+    /// Each copy's span (`[Span]`), from its lowest beginning to its highest
+    /// end; made again only when a slot was taken or put since the last.
+    fn span_list(&mut self) -> std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
+        if self.spans_changed {
+            self.span_list = std::sync::Arc::new(
+                self.spans
+                    .values()
+                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+                    .collect(),
+            );
+            self.spans_changed = false;
+        }
+        self.span_list.clone()
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1844,6 +1864,7 @@ impl Picks {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
+                self.spans_changed = true;
             }
         }
         self.by_watch.remove(was.watch, slot);
@@ -1863,6 +1884,7 @@ impl Picks {
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
+            self.spans_changed = true;
         }
         self.by_watch.insert(picked.watch, slot);
         self.slots.insert(slot, picked);
@@ -4040,11 +4062,7 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let spans = picks.span_list();
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -4056,7 +4074,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
