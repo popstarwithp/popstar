@@ -666,13 +666,17 @@ fn note_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void)
 /// The priority a thread of the known build with real entry `entry` gets
 /// when the title asks `priority`. The console's priorities invert on an
 /// 8-core PC: the render thread and the subrender recording workers go to
-/// highest (+2); the job workers (+2) and the audio mixer (time-critical,
-/// +15), pure CPU work, go to normal, below them.
+/// highest (+2), and the job workers (+2), pure CPU work, go to normal,
+/// below them. The audio mixer, made from the same entry, keeps the
+/// time-critical priority (+15) it asks: its pass is due every audio
+/// period, and at normal, below the render threads on a CPU that is busy
+/// all frame, a pass with more sounds than usual to mix (a burst of them)
+/// comes late and the output stutters.
 fn adjusted(entry: usize, priority: i32) -> i32 {
     match entry {
         SUBRENDER if priority < 2 => 2,
         e if RENDER.contains(&e) && priority < 2 => 2,
-        WORKERS if priority == 15 || priority == 2 => 0,
+        WORKERS if priority == 2 => 0,
         _ => priority,
     }
 }
@@ -896,9 +900,13 @@ mod priority_tests {
         for render in RENDER {
             assert_eq!(adjusted(render, 1), 2);
         }
-        assert_eq!(adjusted(WORKERS, 15), 0);
         assert_eq!(adjusted(WORKERS, 2), 0);
         assert_eq!(adjusted(WORKERS, -1), -1);
         assert_eq!(adjusted(0x1234, 1), 1);
+    }
+
+    #[test]
+    fn the_audio_mixer_keeps_time_critical() {
+        assert_eq!(adjusted(WORKERS, 15), 15);
     }
 }
