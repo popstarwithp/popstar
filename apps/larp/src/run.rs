@@ -281,6 +281,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Hot pure-CPU title functions replaced by Rust ones, after every other
+    // hook so each of those keeps the bytes it placed.
+    // SAFETY: the mapped title image of that size; no title thread runs yet.
+    unsafe { larp_recomp::apply(&hash, image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
