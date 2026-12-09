@@ -16,7 +16,9 @@
 >   - the AVX2/BMI2 BCPack decoder, the libdeflate integration, and frame-rate caps of 120, 240 and none.
 >
 >   By LarpCeption's own notes some of that work came to it from other forks: join wake and the culling-chain fix from **Gimzzy** (GimzzyLarp), the normal-priority reaper from **Lowtide**, heap-ahead and libdeflate from **bandaid**, the BCPack decoder and the AVX2 copy from **larp-xmem-gfx1031** (xmem).
-> - **nerr-fork** ([larp-dan/nerr-fork](https://github.com/larp-dan/nerr-fork), Popstar's earlier fork): the audio work (Opus and reverb on worker threads, pooled XMA voice buffers), the fed-heap write path, the index-picked view pass and the DLSS NaN guard (from larp-dilih by way of nerr-fork); the unattended drive benchmark from **cnf-extras** (MackarelGhost) by way of nerr-fork.
+> - **Popstar**, this fork's maintainer, first wrote part of its work in an earlier fork, nerr-fork ([larp-dan/nerr-fork](https://github.com/larp-dan/nerr-fork)), and brought it here: the audio work (Opus and reverb on worker threads, pooled XMA voice buffers), the fed-heap write path and the index-picked view pass. Two pieces came to nerr-fork from other forks: the DLSS NaN guard from **larp-dilih**, and the unattended drive benchmark from **cnf-extras** (MackarelGhost).
+> - **bandaid** ([dasidk/bandaid](https://github.com/dasidk/bandaid)): the idea of recording a title call's equal global barriers once (its `dedup_globals`), written anew here.
+> - **LarpCity's contributors**: fixes picked from [larpcity/larp](https://github.com/larpcity/larp) keep their original authors in the history.
 
 ---
 
