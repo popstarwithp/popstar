@@ -32,6 +32,9 @@ pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod jobs;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -267,6 +270,7 @@ const GROUPS: &[Group] = &[
     ("lod", 2, lod::apply),
     ("spatial", 2, spatial::apply),
     ("core_rt", 11, core_rt::apply),
+    ("jobs", 2, jobs::apply),
     // GROUPS
 ];
 
@@ -426,6 +430,8 @@ mod tests {
             ("ANIM_CheckClipStateActiveBase", core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_PROLOGUE),
             ("RAGE_UnlinkPoolListNode", core_rt::UNLINK_POOL_LIST_NODE_RVA, core_rt::UNLINK_POOL_LIST_NODE_PROLOGUE),
             ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
+            ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
+            ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
