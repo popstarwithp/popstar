@@ -35,6 +35,7 @@ pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
 pub mod joinwake;
+pub mod jobfutex;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
