@@ -29,6 +29,9 @@ pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod core_rt;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -263,6 +266,7 @@ const GROUPS: &[Group] = &[
     ("lookup", 8, lookup::apply),
     ("lod", 2, lod::apply),
     ("spatial", 2, spatial::apply),
+    ("core_rt", 11, core_rt::apply),
     // GROUPS
 ];
 
@@ -411,6 +415,17 @@ mod tests {
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
             ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
+            ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
+            ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
+            ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),
+            ("RAGE_SetTlsSecondaryBitsetFlags", core_rt::SET_TLS_SECONDARY_BITSET_FLAGS_RVA, core_rt::SET_TLS_SECONDARY_BITSET_FLAGS_PROLOGUE),
+            ("RAGE_CopyCStringBounded", core_rt::COPY_CSTRING_BOUNDED_RVA, core_rt::COPY_CSTRING_BOUNDED_PROLOGUE),
+            ("PED_FindActiveTaskInTree", core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_RVA, core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_PROLOGUE),
+            ("AI_SearchTaskTreeDfsByType", core_rt::AI_SEARCH_TASK_TREE_DFS_RVA, core_rt::AI_SEARCH_TASK_TREE_DFS_PROLOGUE),
+            ("ANIM_CheckClipStateActiveDispatch", core_rt::ANIM_CHECK_CLIP_ACTIVE_DISPATCH_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_DISPATCH_PROLOGUE),
+            ("ANIM_CheckClipStateActiveBase", core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_PROLOGUE),
+            ("RAGE_UnlinkPoolListNode", core_rt::UNLINK_POOL_LIST_NODE_RVA, core_rt::UNLINK_POOL_LIST_NODE_PROLOGUE),
+            ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
