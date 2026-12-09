@@ -35,6 +35,9 @@ pub mod core_rt;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod jobs;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod stream_gc;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -271,6 +274,7 @@ const GROUPS: &[Group] = &[
     ("spatial", 2, spatial::apply),
     ("core_rt", 11, core_rt::apply),
     ("jobs", 2, jobs::apply),
+    ("stream_gc", 3, stream_gc::apply),
     // GROUPS
 ];
 
@@ -432,6 +436,9 @@ mod tests {
             ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
             ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
             ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
+            ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),
+            ("SCR_ReleaseGcHandle", stream_gc::SCR_RELEASE_GC_HANDLE_RVA, stream_gc::SCR_RELEASE_GC_HANDLE_PROLOGUE),
+            ("SCR_FlushDeferredGcHandles", stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_RVA, stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
