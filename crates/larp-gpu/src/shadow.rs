@@ -1812,7 +1812,8 @@ impl Shadow {
         first_in(&self.whole_in, frame)
     }
 
-    /// The copy's own number (see the field).
+    /// The copy's own number (see the field), for diagnostics.
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
