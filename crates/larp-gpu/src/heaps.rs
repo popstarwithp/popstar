@@ -116,6 +116,9 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
 ]);
 
+/// Held while a heap of a kind is made ([`take`]); never with `POOLS` held.
+static MAKING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -135,11 +138,14 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Takes short of room at once make one heap: the
+/// making is one at a time per kind ([`MAKING`]), and a take that waited
+/// cuts from the heap just made if it has room (a burst of misses from the
+/// streaming workers made one 128 MiB heap each).
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    // A piece from a heap made already; `Some(None)` if none can be made.
+    let cut = || -> Option<Option<(ID3D12Heap, usize, u64)>> {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -160,11 +166,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            return Some(Some((h.heap.clone(), i, at)));
         }
-        if pool.refused {
-            return None;
-        }
+        pool.refused.then_some(None)
+    };
+    if let Some(found) = cut() {
+        return found;
+    }
+    // One heap of a kind made at a time; a take that waited for another's
+    // looks again first, and nearly always finds room in that one.
+    let _making = MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = cut() {
+        return found;
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
