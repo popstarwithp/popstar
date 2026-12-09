@@ -776,6 +776,22 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            // The frame's pass over the heap's buffer views, made ahead
+            // (`crate::heapahead`): just ahead of the first lists that need it.
+            if let Some(ahead) = crate::heapahead::before(lists) {
+                let mut held = lock(&queue(this).held);
+                if held.is_empty() && crate::host::late() {
+                    drop(held);
+                    host.execute_late(vec![ahead], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
+                } else {
+                    held.push(Held::Run(vec![ahead], vec![0], [0; 2]));
+                    drop(held);
+                    let mut waiting = lock(&WAITING);
+                    if !waiting.contains(&(this as usize)) {
+                        waiting.push(this as usize);
+                    }
+                }
+            }
             submit_cut(this, lists);
             return;
         }
@@ -1178,6 +1194,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::heapahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

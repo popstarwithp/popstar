@@ -3885,12 +3885,13 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .copied()
+            .filter(|&h| h != 0)
+            .map(|h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -3904,8 +3905,11 @@ impl State {
             list.keep(buffer);
         }
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        if !list.first_use(crate::heapahead::ASKED) {
+            return Some(gpu);
+        }
+        // The frame's pass was made ahead, on a list submitted before this one.
+        if crate::heapahead::serves(object) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -3918,6 +3922,19 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        Self::heap_buffers_pass(list, heap, host, frame);
+        Some(gpu)
+    }
+
+    /// The pass over the heap's buffer views of [`State::heap_buffers`], once a
+    /// frame: their host copies refreshed on `list` (`crate::heapahead` runs
+    /// it ahead of the frame on a list of its own).
+    pub(crate) fn heap_buffers_pass(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+    ) {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4125,7 +4142,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

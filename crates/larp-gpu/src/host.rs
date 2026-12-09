@@ -13340,6 +13340,12 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Whether [`HostList::first_use`] of `key` was asked since the list's
+    /// last reset.
+    pub(crate) fn used(&self, key: usize) -> bool {
+        self.deferred().textures.contains(&key)
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {

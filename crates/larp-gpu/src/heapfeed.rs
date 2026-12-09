@@ -1948,6 +1948,7 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     crate::inplace::line(frames);
+    crate::heapahead::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
