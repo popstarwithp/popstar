@@ -131,6 +131,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: the write-watch asking ([`crate::watch::dirty_spans`])
+    /// its bytes last went up after (0: none yet; `u64::MAX`: its memory is
+    /// not write-watched, so it goes up whole), and the lock that keeps two
+    /// closes from asking at once.
+    uploaded_asked: Mutex<u64>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1988,6 +1993,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            uploaded_asked: Mutex::new(0),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2224,6 +2230,9 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        // Writes from here on are what a close sends up; its first use sends it whole.
+        *shadow.uploaded_asked.get_mut().unwrap_or_else(|e| e.into_inner()) =
+            crate::watch::dirty_spans(start as usize, len as usize, 0).map_or(u64::MAX, |(now, _)| now);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3700,7 +3709,12 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            match written_spans(&shadow) {
+                // Nothing written since: its copy is current.
+                Some(spans) if spans.is_empty() => {}
+                Some(spans) => owned_upload_spans(&shadow, &spans),
+                None => owned_upload(&shadow, Upload::Written),
+            }
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -3806,15 +3820,20 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Where in the copy it goes (0 but for a part of one, [`owned_upload_spans`]).
+    pub(crate) at: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
+    /// Only a piece's first send carries it: the piece is taken once.
     arena: Option<usize>,
+    /// Not its piece's first send (one of several cut from one piece).
+    part: bool,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && !self.part
     }
 }
 
@@ -3920,6 +3939,82 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// The parts of an uploaded copy's object written since its bytes last went
+/// up (`[from, to)` from its start, joined), marking them gone up; none when
+/// it goes up whole: its memory is not write-watched, three quarters or more
+/// of it were written, or this is a diagnostics build, whose check hashes
+/// every upload whole (`crate::bufobj::check`).
+fn written_spans(shadow: &Shadow) -> Option<Vec<(usize, usize)>> {
+    if cfg!(feature = "diagnostics") {
+        return None;
+    }
+    let mut asked = shadow.uploaded_asked.lock().unwrap_or_else(|e| e.into_inner());
+    if *asked == 0 || *asked == u64::MAX {
+        return None;
+    }
+    let Some((now, spans)) = crate::watch::dirty_spans(shadow.start as usize, shadow.len as usize, *asked) else {
+        *asked = u64::MAX;
+        return None;
+    };
+    *asked = now;
+    let written: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+    (written * 4 < shadow.len * 3).then_some(spans)
+}
+
+/// [`owned_upload`] of the parts `spans` ([`written_spans`]) of an uploaded
+/// copy's object: one piece of upload memory holds them one after another,
+/// each its own send to its place in the copy.
+fn owned_upload_spans(shadow: &Arc<Shadow>, spans: &[(usize, usize)]) {
+    let total: u64 = spans.iter().map(|&(a, b)| (b - a) as u64).sum();
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(total, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                // SAFETY: the upload memory's mapping, `total` bytes at least.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, total as usize) };
+                let mut cursor = 0usize;
+                for (i, &(a, b)) in spans.iter().enumerate() {
+                    let part = &mut into[cursor..cursor + (b - a)];
+                    if !crate::host::read_title((shadow.start as usize + a) as *const u8, part) {
+                        part.fill(0);
+                    }
+                    sends.sends.push(OwnedSend {
+                        copy: shadow.clone(),
+                        upload: upload.clone(),
+                        offset: offset + cursor as u64,
+                        len: (b - a) as u64,
+                        at: a as u64,
+                        arena: if i == 0 { arena } else { None },
+                        part: i != 0,
+                    });
+                    cursor += b - a;
+                }
+                if let Some(object) = &shadow.uploaded {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                // (Made for another length: dropped unlocked.)
+                drop(made);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
@@ -3993,7 +4088,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, at: 0, arena, part: false });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 

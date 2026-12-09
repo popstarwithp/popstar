@@ -426,6 +426,71 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// The parts of `[start, start + len)` written since asking `since`, at the
+/// kernel's 4 KiB pages: `[from, to)` from `start`, joined, with this
+/// asking's number. The kernel's bits are reset, and the pages found go into
+/// the journal as every asking's do, so the other askers of that memory
+/// ([`writes`]) still see them; pages the journal holds as written after
+/// `since` (by another asker's reset) count whole (64 KiB). `since` 0 only
+/// starts: the bits reset, no parts. `None` if the memory is not
+/// write-watched.
+pub(crate) fn dirty_spans(start: usize, len: usize, since: u64) -> Option<(u64, Vec<(usize, usize)>)> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let end = start.checked_add(len)?;
+    let (a4, b4) = (start & !(KERNEL_PAGE - 1), end.next_multiple_of(KERNEL_PAGE));
+    let mut count = (b4 - a4) / KERNEL_PAGE;
+    let mut j = journal_write();
+    if j.found.len() < count {
+        j.found.resize(count, 0);
+    }
+    let mut granularity = 0u32;
+    // SAFETY: `found` holds `count` entries at least; `a4..b4` is whole pages.
+    let rc = unsafe {
+        GetWriteWatch(WRITE_WATCH_FLAG_RESET, a4 as *const _, b4 - a4, j.found.as_mut_ptr().cast(), &mut count, &mut granularity)
+    };
+    if rc != 0 {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut part = |s: usize, e: usize| {
+        let (s, e) = (s.max(start), e.min(end));
+        if s < e {
+            spans.push((s - start, e - start));
+        }
+    };
+    if since > 0 {
+        for (&p, _) in j.written.range(start / PAGE..end.div_ceil(PAGE)).filter(|&(_, &w)| w > since) {
+            part(p * PAGE, (p + 1) * PAGE);
+        }
+    }
+    let step = (granularity as usize).max(KERNEL_PAGE);
+    for i in 0..count {
+        let at = j.found[i];
+        j.written.insert(at / PAGE, now);
+        if since > 0 {
+            part(at, at.saturating_add(step));
+        }
+    }
+    drop(j);
+    Some((now, joined_spans(spans)))
+}
+
+/// `spans` in order, those that meet or touch made one.
+fn joined_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -2495,3 +2560,50 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dirty_spans_tests {
+    use super::*;
+
+    #[test]
+    fn written_parts_are_found_joined_and_seen_by_other_askers() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 2 * PAGE;
+        // SAFETY: a write-watched region of ours, written and freed here.
+        unsafe {
+            let ptr = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            assert!(!ptr.is_null());
+            let base = ptr as usize;
+            let (g0, none) = dirty_spans(base, len, 0).expect("write-watched");
+            assert!(g0 > 0 && none.is_empty());
+            let (g1, none) = dirty_spans(base, len, g0).unwrap();
+            assert!(none.is_empty(), "nothing written");
+            // Pages 0 and 3: two parts.
+            *(base as *mut u8) = 1;
+            *((base + 3 * KERNEL_PAGE + 17) as *mut u8) = 2;
+            let (g2, spans) = dirty_spans(base, len, g1).unwrap();
+            assert_eq!(spans, [(0, KERNEL_PAGE), (3 * KERNEL_PAGE, 4 * KERNEL_PAGE)]);
+            // Pages 1 and 2: one part.
+            *((base + KERNEL_PAGE) as *mut u8) = 3;
+            *((base + 2 * KERNEL_PAGE) as *mut u8) = 4;
+            let (g3, spans) = dirty_spans(base, len, g2).unwrap();
+            assert_eq!(spans, [(KERNEL_PAGE, 3 * KERNEL_PAGE)]);
+            // Another asker resets the bits first: the journal still tells.
+            *((base + PAGE + 500) as *mut u8) = 5;
+            let _ = writes(base + PAGE, base + 2 * PAGE);
+            let (_, spans) = dirty_spans(base, len, g3).unwrap();
+            assert_eq!(spans, [(PAGE, 2 * PAGE)]);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        let plain = vec![0u8; 8192];
+        assert!(dirty_spans(plain.as_ptr() as usize, plain.len(), 0).is_none());
+    }
+
+    #[test]
+    fn spans_that_meet_or_touch_are_joined() {
+        assert_eq!(joined_spans(vec![(8, 9), (0, 4), (4, 6), (5, 7)]), [(0, 7), (8, 9)]);
+        assert!(joined_spans(Vec::new()).is_empty());
+    }
+}
+
