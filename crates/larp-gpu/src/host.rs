@@ -18567,8 +18567,8 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
-/// What decides whether a borderless window stays a pixel short of its
-/// monitor ([`Borderless::stays_short`]).
+/// What decides whether a borderless window is a pixel taller than its
+/// monitor ([`Borderless::off_by_a_pixel`]).
 #[derive(Clone, Copy)]
 struct Borderless {
     /// `LARP_BORDERLESS_EXACT`: always cover the whole monitor.
@@ -18581,13 +18581,13 @@ struct Borderless {
 }
 
 impl Borderless {
-    /// Whether the window stays a pixel short of its monitor (and topmost)
+    /// Whether the window is a pixel taller than its monitor (and topmost)
     /// so that DWM keeps it in Composed Flip. Never under Wine: there is no
     /// DWM, and winex11 marks a window full-screen
     /// (`_NET_WM_STATE_FULLSCREEN`) only if it covers its whole monitor; a
-    /// window a pixel short of it is not, and without a frame it is also
+    /// window a pixel off its size is not, and without a frame it is also
     /// fixed in size, which window managers float.
-    fn stays_short(self) -> bool {
+    fn off_by_a_pixel(self) -> bool {
         !self.exact && !self.wine && self.composed
     }
 }
@@ -18629,12 +18629,12 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // Only make the borderless window 1px taller than the monitor when the swap chain exceeds the monitor's
         // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
-        // Never under Wine, where the trim stops the window counting as full-screen
-        // ([`Borderless::stays_short`]); the three switches are then ignored.
+        // Never under Wine, where the extra row stops the window counting as full-screen
+        // ([`Borderless::off_by_a_pixel`]); the three switches are then ignored.
         let env_on = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -18643,21 +18643,23 @@ fn switch_borderless(hwnd: HWND) {
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
             || env_on("LARP_NO_TEARING")
             || env_on("LARP_BORDERLESS_COMPOSED");
-        let short = Borderless {
+        let taller = Borderless {
             exact: env_on("LARP_BORDERLESS_EXACT"),
             composed,
             wine: on_wine(),
         }
-        .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
+        .off_by_a_pixel();
+        let borderless_h = if taller {
+            (m.bottom - m.top) + 1
         } else {
             m.bottom - m.top
         };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+        // To stay in DWM Composed Flip the window must differ from the monitor in size; a pixel
+        // taller rather than shorter leaves no row of the taskbar showing under the picture when it
+        // is rendered above the monitor's resolution. Windows Shell does not treat it as fullscreen,
+        // so it would leave the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
+        let z_after = if taller { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
             Some(z_after),
@@ -18672,7 +18674,7 @@ fn switch_borderless(hwnd: HWND) {
             style,
             ex_style,
             placement,
-            topmost: short,
+            topmost: taller,
         });
         tracing::debug!(
             left = m.left,
@@ -18947,7 +18949,7 @@ mod borderless_tests {
             composed,
             wine,
         }
-        .stays_short()
+        .off_by_a_pixel()
     }
 
     #[test]
