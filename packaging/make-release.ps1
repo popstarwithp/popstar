@@ -1,9 +1,13 @@
-# Assembles a popstar release zip from this repository's packaging files, a release build in
-# target\, and the third-party runtime binaries of a LarpCity FULL package (not kept in the repository).
+# Builds larp for release and assembles a popstar release zip from this repository's packaging files,
+# that build, and the third-party runtime binaries of a LarpCity FULL package (not kept in the repository).
 #
 #   .\packaging\make-release.ps1 -Runtime 'D:\Larp\bin' -Out 'D:\release'
 #
-# Build first: cargo build --release -p larp (it also compiles target\shader-replace\).
+# The build (cargo build --release -p larp, into target\package\) leaves the builder's folders out of
+# larp.exe: paths under the user profile, cargo's and rustup's homes and the repository are written as
+# `profile`, `cargo`, `rustup` and `popstar`, and the exe names its pdb without a folder. The pdb is not
+# packaged: the linker writes those folders into it. The script refuses a zip whose exe still holds the
+# user profile's path or the user name.
 param(
     [Parameter(Mandatory)] [string] $Runtime,
     [Parameter(Mandatory)] [string] $Out,
@@ -19,12 +23,42 @@ try {
     $commit = git rev-parse --short HEAD
 } finally { Pop-Location }
 
-$exe = Join-Path $repo 'target\release\larp.exe'
-$pdb = Join-Path $repo 'target\release\larp.pdb'
-$shaders = Join-Path $repo 'target\shader-replace'
-foreach ($p in $exe, $pdb, $shaders) { if (-not (Test-Path -LiteralPath $p)) { throw "missing $p; run cargo build --release -p larp" } }
 $runtimeItems = 'D3D12', 'dlss', 'fsr', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 foreach ($r in $runtimeItems) { if (-not (Test-Path -LiteralPath (Join-Path $Runtime $r))) { throw "missing $r in $Runtime" } }
+
+# The build, with the builder's folders remapped
+$profileDir = $env:USERPROFILE
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profileDir '.cargo' }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $profileDir '.rustup' }
+# Most specific first: rustc applies the last matching prefix.
+$flags = @(
+    "--remap-path-prefix=$profileDir=profile"
+    "--remap-path-prefix=$repo=popstar"
+    "--remap-path-prefix=$rustupHome=rustup"
+    "--remap-path-prefix=$cargoHome=cargo"
+    '-C', 'link-arg=/PDBALTPATH:%_PDB%'
+)
+$target = Join-Path $repo 'target\package'
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+$env:CARGO_TARGET_DIR = $target
+Push-Location $repo
+try {
+    cargo build --release -p larp
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+} finally {
+    Pop-Location
+    Remove-Item env:CARGO_ENCODED_RUSTFLAGS, env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+}
+$exe = Join-Path $target 'release\larp.exe'
+# (The build writes the replacement shaders to the repository's target\, whatever the target folder.)
+$shaders = Join-Path $repo 'target\shader-replace'
+foreach ($p in $exe, $shaders) { if (-not (Test-Path -LiteralPath $p)) { throw "missing $p after the build" } }
+
+# The exe must not name the builder
+$text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+foreach ($s in @($profileDir, $env:USERNAME) | Where-Object { $_ }) {
+    if ($text.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "larp.exe still holds '$s'; not packaged" }
+}
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) "popstar-release-$commit"
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
@@ -45,8 +79,8 @@ $readme = Join-Path $larp 'README.txt'
 (Get-Content -LiteralPath $readme -Raw).Replace('{VERSION}', $Version).Replace('{COMMIT}', $commit) |
     Set-Content -LiteralPath $readme -NoNewline
 
-# The build
-Copy-Item -LiteralPath $exe, $pdb -Destination $bin
+# The build (no pdb)
+Copy-Item -LiteralPath $exe -Destination $bin
 Copy-Item -LiteralPath $shaders -Destination $bin -Recurse
 
 # Third-party runtime binaries
@@ -57,7 +91,7 @@ $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     "popstar $Version - Windows (FULL)"
     'Not an official LarpCity build. Fork of https://github.com/larpcity/larp.'
     "Source: https://github.com/popstarwithp/popstar  commit $commit"
-    'Profile: cargo build --release -p larp'
+    'Profile: cargo build --release -p larp (builder paths remapped, pdb not included)'
     "larp.exe SHA-256: $exeHash"
 ) | Set-Content -LiteralPath (Join-Path $larp 'BUILD.txt')
 
