@@ -1,3 +1,25 @@
+> ## popstar: a fork of LarpCity
+>
+> This repository is a fork of **[larpcity/larp](https://github.com/larpcity/larp)**, maintained by **Popstar**. Upstream changes are pulled in selectively: each one is read and tested before it lands here, rather than merged wholesale. Everything below the line is upstream's README, kept as it is; links in it point at upstream.
+>
+> **License.** This fork stays under upstream's license, **GPL-3.0-or-later** (the [LICENSE](LICENSE) file is the GNU GPL version 3; the workspace's `Cargo.toml` declares `GPL-3.0-or-later`). Third-party code vendored here keeps its own license and notice: **libdeflate 1.27** by Eric Biggers (MIT; its notice is [`third-party/libdeflate-1.27/COPYING`](third-party/libdeflate-1.27/COPYING)), built from source by `crates/larp-deflate` for zlib decompression.
+>
+> ### Credits for this fork's work
+>
+> - **REA, [LarpCeption](https://github.com/larpalpatin/LarpCeption)** (`GPL-3.0-or-later`, as this repository): the original author of the performance work ported here, each such commit co-authored by REA. From that work:
+>   - render-thread scheduling: longest-first order of the parallel render phases and the lighting phase split across three recording threads;
+>   - the `larp-recomp` groups: title locks and queues, allocator, hash lookups, LOD, spatial cull, bitsets and task trees, the job ring, the streaming slot cache and script GC handles, rewritten in Rust;
+>   - thread placement (denormals flushed, wake boost kept, render and job thread priorities) and the job workers sleeping on their awake flags;
+>   - texture and heap work: mips made off the submit thread and found by address, best-fit texture placement, the kept-mip floor, the heap view pass (its span list, slot picks, interval lookups, run ahead of the frame), in-place copies of the fed heap, one heap made at a time, written-pages-only buffer uploads, the clwb loop left out;
+>   - the bind cache (constants alone sent when nothing else of a bind moved), ray-tracing counters in video memory, the AVX2 copy of title memory;
+>   - clzero and monitorx/mwaitx replacements, the borderless window fix, the culling chain's pipelines waited for;
+>   - the AVX2/BMI2 BCPack decoder, the libdeflate integration, and frame-rate caps of 120, 240 and none.
+>
+>   By LarpCeption's own notes some of that work came to it from other forks: join wake and the culling-chain fix from **Gimzzy** (GimzzyLarp), the normal-priority reaper from **Lowtide**, heap-ahead and libdeflate from **bandaid**, the BCPack decoder and the AVX2 copy from **larp-xmem-gfx1031** (xmem).
+> - **nerr-fork** ([larp-dan/nerr-fork](https://github.com/larp-dan/nerr-fork), Popstar's earlier fork): the audio work (Opus and reverb on worker threads, pooled XMA voice buffers), the fed-heap write path, the index-picked view pass and the DLSS NaN guard (from larp-dilih by way of nerr-fork); the unattended drive benchmark from **cnf-extras** (MackarelGhost) by way of nerr-fork.
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
