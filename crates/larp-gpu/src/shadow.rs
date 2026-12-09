@@ -98,6 +98,9 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// The frame the heap views pass last refreshed this copy whole (an
+    /// unwatched one; `u64::MAX`: never), for [`Shadow::first_whole_in`].
+    whole_in: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -1797,6 +1800,13 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the heap views pass refreshes this unwatched copy whole in
+    /// `frame`: the first time it asks in that frame (a copy made where one
+    /// let go was, `let_go_idle`, has never been refreshed).
+    pub(crate) fn first_whole_in(&self, frame: u64) -> bool {
+        first_in(&self.whole_in, frame)
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -1969,6 +1979,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            whole_in: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
             owned: false,
@@ -5222,5 +5233,27 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+/// Whether `frame` is new to `mark` (the last frame it was marked in;
+/// `u64::MAX` for none), marking it.
+fn first_in(mark: &AtomicU64, frame: u64) -> bool {
+    mark.swap(frame, Ordering::Relaxed) != frame
+}
+
+#[cfg(test)]
+mod first_in_tests {
+    use super::first_in;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_copy_is_refreshed_whole_once_a_frame() {
+        let mark = AtomicU64::new(u64::MAX);
+        assert!(first_in(&mark, 0), "never refreshed");
+        assert!(!first_in(&mark, 0), "again in the same frame");
+        assert!(first_in(&mark, 1));
+        assert!(!first_in(&mark, 1));
+        assert!(first_in(&mark, 5), "frames skipped");
     }
 }
