@@ -72,6 +72,11 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// When a worker took it and when the worker was done with it, as
+    /// [`crate::host::now_us`] plus one (0: not yet): said with a long wait
+    /// for it in play ([`wait_for`]), so that a pipeline left in the queue
+    /// is told from one whose making was slow.
+    worker_span: [AtomicU64; 2],
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +111,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            worker_span: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -127,6 +133,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            worker_span: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -291,6 +298,10 @@ impl Pending {
         }
         self.warmed.store(true, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        // Its making again is timed afresh ([`Pending::worker_span`]).
+        for t in &self.worker_span {
+            t.store(0, Ordering::Relaxed);
+        }
         true
     }
 
@@ -856,6 +867,19 @@ fn blocked_ms() -> f64 {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
+/// For the line of a long wait that began at `started_us`: when the worker
+/// took the pipeline, in ms after the wait began (below 0: before it), and
+/// how long its making took, from [`Pending::worker_span`] (0: not yet). The
+/// worker marks its end after the wake of the waiters, so an end not marked
+/// yet is `now_us`, the wait's end.
+fn worker_span_ms(started_us: u64, now_us: u64, [took, done]: [u64; 2]) -> (Option<f64>, Option<f64>) {
+    let took = took.checked_sub(1);
+    let done = done.checked_sub(1).or(Some(now_us));
+    let after = took.map(|t| (t as f64 - started_us as f64) / 1000.0);
+    let making = took.zip(done).filter(|(t, d)| d >= t).map(|(t, d)| (d - t) as f64 / 1000.0);
+    (after, making)
+}
+
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
@@ -878,6 +902,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let started_us = crate::host::now_us();
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -913,9 +938,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
+            let span = [0, 1].map(|i| p.worker_span[i].load(Ordering::Relaxed));
+            let (worker_took_ms, worker_making_ms) = worker_span_ms(started_us, crate::host::now_us(), span);
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                worker_took_ms_after_the_wait_began = ?worker_took_ms,
+                worker_making_ms = ?worker_making_ms,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -2087,11 +2116,30 @@ fn workers() -> bool {
                         });
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
+                        p.worker_span[1].store(0, Ordering::Relaxed);
+                        p.worker_span[0].store(crate::host::now_us() + 1, Ordering::Relaxed);
+                        let translating = super::thread_translation_ns();
                         {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
                             p.make();
+                        }
+                        let translating = super::thread_translation_ns().saturating_sub(translating);
+                        p.worker_span[1].store(crate::host::now_us() + 1, Ordering::Relaxed);
+                        let making = began.elapsed();
+                        if long_in_play(making, holding_input()) {
+                            // Where a long making went: the shaders'
+                            // translations, or the rest (the driver's part
+                            // is in the waits' lines, `in_play_counts`).
+                            tracing::info!(
+                                ms = making.as_millis() as u64,
+                                translating_ms = translating / 1_000_000,
+                                asked = p.asked.load(Ordering::Relaxed) != u64::MAX,
+                                shaders = ?p.shaders,
+                                pso = %p.key(),
+                                "pipeline: a worker's making of one took long in play"
+                            );
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2524,6 +2572,37 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+#[cfg(test)]
+mod worker_span_tests {
+    use super::worker_span_ms;
+
+    #[test]
+    fn a_pipeline_taken_after_the_wait_began_is_said_queued_that_long() {
+        // Taken 8,000 ms after the wait began, made in 20 ms.
+        let (after, making) = worker_span_ms(1_000_000, 9_100_000, [9_000_001, 9_020_001]);
+        assert_eq!(after, Some(8000.0));
+        assert_eq!(making, Some(20.0));
+    }
+
+    #[test]
+    fn a_pipeline_taken_before_the_wait_is_said_below_zero() {
+        let (after, making) = worker_span_ms(1_000_000, 1_500_000, [500_001, 1_400_001]);
+        assert_eq!(after, Some(-500.0));
+        assert_eq!(making, Some(900.0));
+    }
+
+    #[test]
+    fn an_end_not_marked_yet_is_the_end_of_the_wait() {
+        let (_, making) = worker_span_ms(1_000_000, 1_300_000, [1_100_001, 0]);
+        assert_eq!(making, Some(200.0));
+    }
+
+    #[test]
+    fn a_pipeline_no_worker_took_has_no_span() {
+        assert_eq!(worker_span_ms(1_000_000, 2_000_000, [0, 0]), (None, None));
+    }
 }
 
 #[cfg(test)]

@@ -332,7 +332,20 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    THREAD_TRANSLATION_NS.set(THREAD_TRANSLATION_NS.get().saturating_add(ns));
     t.as_ref()
+}
+
+thread_local! {
+    /// [`TRANSLATION_NS`] of the calling thread alone, both kinds together:
+    /// what a pipeline worker's making of one pipeline spent having its
+    /// shaders' translations is the change across it (`make`).
+    static THREAD_TRANSLATION_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The calling thread's [`THREAD_TRANSLATION_NS`] so far.
+pub(crate) fn thread_translation_ns() -> u64 {
+    THREAD_TRANSLATION_NS.get()
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
