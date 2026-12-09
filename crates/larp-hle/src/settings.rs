@@ -235,6 +235,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A number variable's value: 1 to 1000; for the frame-rate cap also `0` or
+/// `unlimited`, for no cap ([`larp_game::settings::UNLIMITED`]).
+fn field_value(key: &str, text: &str) -> Option<f64> {
+    let t = text.trim();
+    if key == "frame_rate" && (t == "0" || t.eq_ignore_ascii_case("unlimited")) {
+        return Some(larp_game::settings::UNLIMITED);
+    }
+    t.parse::<u32>().ok().filter(|r| (1..=1000).contains(r)).map(f64::from)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -256,12 +266,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => field_value(s.key, &text),
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -482,6 +487,26 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod frame_rate_tests {
+    use super::{SETTINGS, field_value, parse};
+
+    #[test]
+    fn the_cap_takes_higher_rates_and_none() {
+        let s = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let pick = |v: &str| parse(s, v).flatten().map(|i| s.choices[i].value);
+        assert_eq!(pick("120"), Some(120.0));
+        assert_eq!(pick("240"), Some(240.0));
+        assert_eq!(pick("Unlimited"), Some(1000.0));
+        assert_eq!(field_value("frame_rate", " unlimited "), Some(1000.0));
+        assert_eq!(field_value("frame_rate", "0"), Some(1000.0));
+        assert_eq!(field_value("frame_rate", "144"), Some(144.0));
+        // Only the cap reads 0 as none.
+        assert_eq!(field_value("other", "0"), None);
+        assert_eq!(field_value("frame_rate", "1001"), None);
+    }
 }
 
 #[cfg(test)]

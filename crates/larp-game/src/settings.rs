@@ -188,6 +188,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// The frame-rate cap taken as no cap: the most the title's field is given
+/// (one game-clock step a millisecond).
+pub const UNLIMITED: f64 = 1000.0;
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -303,7 +307,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0), c("unlimited", UNLIMITED)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
