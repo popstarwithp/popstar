@@ -746,6 +746,35 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// The kept entries as the call records them, with no global barrier
+    /// another of the same call already gives: the barriers of one
+    /// `Barrier` call are a set, so a second equal one orders nothing the
+    /// first does not, and [`FULL`] (everything before, everything after,
+    /// any access) orders whatever any other global barrier could. The
+    /// first of equal ones is kept, and the order of the rest. Runs after
+    /// [`Read::widen`] and [`Read::host_access`], which make entries equal
+    /// that the title gave apart. (The idea: bandaid's `dedup_globals`,
+    /// github.com/dasidk/bandaid.)
+    fn dedup_globals(&mut self) {
+        if self.kept.len() < 2 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut at = 0;
+        while at < self.kept.len() {
+            let g = self.kept[at];
+            if self.kept[..at].contains(&g) {
+                self.kept.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1035,6 +1064,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1623,6 +1653,37 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_global_barriers_of_one_call_are_recorded_once_in_order() {
+        let one = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let other_access = Global { access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST], ..one };
+        let other_sync = Global { sync: [SYNC_ALL, SYNC_COPY], ..one };
+        let mut read = Read { kept: vec![one, other_access, one, other_sync, other_access], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [one, other_access, other_sync]);
+        read.dedup_globals();
+        assert_eq!(read.kept, [one, other_access, other_sync]);
+    }
+
+    #[test]
+    fn a_full_global_barrier_stands_for_every_other_of_its_call() {
+        let one = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let mut read = Read { kept: vec![one, FULL, one], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [FULL]);
+    }
+
+    #[test]
+    fn distinct_or_single_global_barriers_are_left_as_they_are() {
+        let one = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let mut read = Read { kept: vec![one], ..Read::default() };
+        read.dedup_globals();
+        assert_eq!(read.kept, [one]);
+        let mut empty = Read::default();
+        empty.dedup_globals();
+        assert!(empty.kept.is_empty());
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
