@@ -17,6 +17,9 @@
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod alloc;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -247,6 +250,7 @@ type Group = (&'static str, usize, unsafe fn(usize, usize, &mut DetourPool) -> u
 #[cfg(windows)]
 const GROUPS: &[Group] = &[
     ("sync", 13, sync::apply),
+    ("alloc", 14, alloc::apply),
     // GROUPS
 ];
 
@@ -266,6 +270,7 @@ pub unsafe fn apply(blake3_hex: &str, base: usize, size: usize) -> usize {
         return 0;
     };
     sync::init_base(base);
+    alloc::init_base(base);
     let mut total = 0;
     for &(name, of, install) in GROUPS {
         // SAFETY: delegated to the caller.
@@ -368,6 +373,20 @@ mod tests {
             ("SYNC_UnlockRwLockWrite", sync::RWLOCK_REL_WRITE_RVA, sync::RWLOCK_REL_WRITE_PROLOGUE),
             ("SYNC_ReleaseSharedRwLockDirect", sync::RWLOCK_REL_SHARED_DIRECT_RVA, sync::RWLOCK_REL_SHARED_DIRECT_PROLOGUE),
             ("D3D12_WaitGfxFlushSyncSignal", sync::WAIT_GFX_FLUSH_RVA, sync::WAIT_GFX_FLUSH_PROLOGUE),
+            ("vic_AllocLcmBump", alloc::ALLOC_LCM_BUMP_RVA, alloc::ALLOC_LCM_BUMP_PROLOGUE),
+            ("vic_AlignDownRel", alloc::ALIGN_DOWN_REL_RVA, alloc::ALIGN_DOWN_REL_PROLOGUE),
+            ("vic_AlignUpRel", alloc::ALIGN_UP_REL_RVA, alloc::ALIGN_UP_REL_PROLOGUE),
+            ("MEM_FlushCpuCacheRangeClwb", alloc::FLUSH_CPU_CACHE_CLWB_RVA, alloc::FLUSH_CPU_CACHE_CLWB_PROLOGUE),
+            ("GFX_FlushVideoDecoderPlanesClwb", alloc::FLUSH_VIDEO_PLANES_CLWB_RVA, alloc::FLUSH_VIDEO_PLANES_CLWB_PROLOGUE),
+            ("GFX_FillBufferNonTemporal0xFF", alloc::FILL_BUFFER_NT_0XFF_RVA, alloc::FILL_BUFFER_NT_0XFF_PROLOGUE),
+            ("AUDIO_ZeroBuffer1024NonTemporal", alloc::ZERO_BUFFER_1024_NT_RVA, alloc::ZERO_BUFFER_1024_NT_PROLOGUE),
+            ("MEM_SetTlsAllocator", alloc::SET_TLS_ALLOCATOR_RVA, alloc::SET_TLS_ALLOCATOR_PROLOGUE),
+            ("MEM_PushScopedTlsAllocator", alloc::PUSH_SCOPED_TLS_ALLOC_RVA, alloc::PUSH_SCOPED_TLS_ALLOC_PROLOGUE),
+            ("MEM_AllocEngineAligned", alloc::ALLOC_ENGINE_ALIGNED_RVA, alloc::ALLOC_ENGINE_ALIGNED_PROLOGUE),
+            ("MEM_FreeEngineBlockDirect", alloc::FREE_ENGINE_BLOCK_DIRECT_RVA, alloc::FREE_ENGINE_BLOCK_DIRECT_PROLOGUE),
+            ("MEM_PushScopedMemTypeHeap", alloc::PUSH_SCOPED_MEM_TYPE_HEAP_RVA, alloc::PUSH_SCOPED_MEM_TYPE_HEAP_PROLOGUE),
+            ("MEM_PushDefaultHeapTlsScope", alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
+            ("MEM_PopDefaultHeapTlsScope", alloc::POP_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::POP_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
