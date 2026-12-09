@@ -589,6 +589,25 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// The title's `SetProcessPriorityBoost`. The title turns Windows' wake
+/// boost off for the whole process at start, which slows the wake of every
+/// thread blocked on an event, larp's own included; a request to turn it
+/// off is answered done and not passed on, one to turn it on is.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    if keeps_boost(disable) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("thread placement: the title turns Windows' wake boost off; kept on"));
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
+/// Whether a `SetProcessPriorityBoost` request is answered without passing
+/// it on: any that asks the boost off.
+fn keeps_boost(disable: i32) -> bool {
+    disable != 0
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -598,7 +617,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
@@ -750,5 +774,24 @@ mod tests {
         assert_eq!(exit, 7, "the title's routine ran with its parameter");
         assert_eq!(seen[0] & super::FTZ_DAZ, super::FTZ_DAZ, "mxcsr {:#x}", seen[0]);
         crate::modules::files::host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut std::ffi::c_void) -> i32)(thread);
+    }
+
+    #[test]
+    fn only_requests_to_turn_the_wake_boost_off_are_kept_back() {
+        assert!(super::keeps_boost(1));
+        assert!(super::keeps_boost(-1));
+        assert!(!super::keeps_boost(0));
+    }
+
+    #[test]
+    fn turning_the_wake_boost_off_leaves_it_on() {
+        let process = crate::modules::files::host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut std::ffi::c_void)();
+        let get = crate::modules::files::host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32);
+        let mut before = 0;
+        assert!(get(process, &mut before) != 0);
+        assert_eq!(super::SetProcessPriorityBoost(process, 1), 1);
+        let mut after = 0;
+        assert!(get(process, &mut after) != 0);
+        assert_eq!(after, before, "the boost setting changed");
     }
 }
