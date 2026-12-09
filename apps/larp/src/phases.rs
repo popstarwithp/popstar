@@ -68,6 +68,23 @@ pub(crate) struct Phase {
     pub _pad: [u64; 4],
 }
 
+/// Offsets of `Phase`'s fields, to read the title's phase objects (which
+/// need not be as aligned as ours) without a reference.
+pub(crate) const DEP_SEM: usize = 0x00;
+pub(crate) const FN: usize = 0x08;
+pub(crate) const THIS: usize = 0x10;
+pub(crate) const ARG: usize = 0x18;
+pub(crate) const ID: usize = 0x1C;
+
+/// A field of a phase object.
+///
+/// # Safety
+/// `phase` is a live phase object of the title (or one of ours).
+pub(crate) unsafe fn field<T: Copy>(phase: usize, at: usize) -> T {
+    // SAFETY: by the contract.
+    unsafe { ((phase + at) as *const T).read_unaligned() }
+}
+
 /// The lighting phase's function.
 pub(crate) const LIGHTING: usize = 0x015B_4AA0;
 
@@ -144,11 +161,11 @@ unsafe fn task_weight(task: usize, base: usize) -> u16 {
         return 0;
     }
     // SAFETY: a phase object, laid out as `Phase`.
-    let p = unsafe { &*(phase as *const Phase) };
-    if p.dep_sem != 0 {
+    let (dep_sem, fn_ptr, id) = unsafe { (field::<usize>(phase, DEP_SEM), field::<usize>(phase, FN), field::<u32>(phase, ID)) };
+    if dep_sem != 0 {
         return 0;
     }
-    weight(p.phase_id, p.fn_ptr.wrapping_sub(base))
+    crate::lighting::weight_of(phase, fn_ptr, base).unwrap_or_else(|| weight(id, fn_ptr.wrapping_sub(base)))
 }
 
 fn set_event(base: usize, event: usize) -> usize {
@@ -170,6 +187,11 @@ fn flush_wakes() {
             set_event(base, event);
         }
     }
+}
+
+/// After `frame_run_render_phases`: any wake still held is made.
+pub(crate) fn after_frame() {
+    flush_wakes();
 }
 
 /// In place of the wake at the batch's first task: held back until the
@@ -210,7 +232,7 @@ extern "system" fn lock_and_wake(mutex: usize) -> usize {
                 tasks[j] = ring.add(slot(j)).read();
                 weights[j] = task_weight(tasks[j], base);
             }
-            for (j, from) in order(&weights[..count], TOP).into_iter().enumerate() {
+            for (j, from) in order(&weights[..count], crate::lighting::top()).into_iter().enumerate() {
                 ring.add(slot(j)).write(tasks[from]);
             }
         }

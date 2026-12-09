@@ -436,7 +436,11 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    crate::lighting::before_frame(list);
+    let result = original(list, b, c, d);
+    crate::lighting::after_frame();
+    crate::phases::after_frame();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -685,6 +689,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
             crate::phases::install(blake3_hex, base, s.run_phases);
+            crate::lighting::install(base);
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }

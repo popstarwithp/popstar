@@ -12,6 +12,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod lighting;
 mod mips;
 mod mods;
 #[cfg(windows)]
