@@ -20,6 +20,9 @@ pub mod sync;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod lookup;
+
 /// The build the targets are for.
 pub const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -251,6 +254,7 @@ type Group = (&'static str, usize, unsafe fn(usize, usize, &mut DetourPool) -> u
 const GROUPS: &[Group] = &[
     ("sync", 13, sync::apply),
     ("alloc", 14, alloc::apply),
+    ("lookup", 8, lookup::apply),
     // GROUPS
 ];
 
@@ -387,6 +391,14 @@ mod tests {
             ("MEM_PushScopedMemTypeHeap", alloc::PUSH_SCOPED_MEM_TYPE_HEAP_RVA, alloc::PUSH_SCOPED_MEM_TYPE_HEAP_PROLOGUE),
             ("MEM_PushDefaultHeapTlsScope", alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
             ("MEM_PopDefaultHeapTlsScope", alloc::POP_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::POP_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
+            ("vic_LookupShaderParamSet", lookup::LOOKUP_SHADER_PARAM_RVA, lookup::LOOKUP_SHADER_PARAM_PROLOGUE),
+            ("vic_OpenHashLookupU32", lookup::OPEN_HASH_LOOKUP_U32_RVA, lookup::OPEN_HASH_LOOKUP_U32_PROLOGUE),
+            ("HASH_FindNextPrimeTableSize", lookup::FIND_NEXT_PRIME_RVA, lookup::FIND_NEXT_PRIME_PROLOGUE),
+            ("HASH_LookupChainedMapU32", lookup::LOOKUP_CHAINED_MAP_U32_RVA, lookup::LOOKUP_CHAINED_MAP_U32_PROLOGUE),
+            ("HASH_LookupGlobalChainedMapU64", lookup::LOOKUP_GLOBAL_CHAINED_U64_RVA, lookup::LOOKUP_GLOBAL_CHAINED_U64_PROLOGUE),
+            ("HASH_FindKeyInChainedTables", lookup::FIND_KEY_IN_CHAINED_TABLES_RVA, lookup::FIND_KEY_IN_CHAINED_TABLES_PROLOGUE),
+            ("HASH_Murmur3LookupU16", lookup::MURMUR3_LOOKUP_U16_RVA, lookup::MURMUR3_LOOKUP_U16_PROLOGUE),
+            ("HASH_Murmur3LockedLookupPtr", lookup::MURMUR3_LOCKED_LOOKUP_PTR_RVA, lookup::MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE),
             // TARGETS
         ];
         for &(name, rva, expected) in targets {
