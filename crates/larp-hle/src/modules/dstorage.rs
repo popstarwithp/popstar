@@ -1323,7 +1323,24 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || inflate_libdeflate(source, out).or_else(|_| inflate_into(source, out)))
+}
+
+/// libdeflate's whole-buffer inflate (`larp_deflate`), one decompressor a
+/// thread, which decodes a whole chunk at once rather than as a stream. A
+/// stream it refuses goes to `zlib_rs` ([`inflate_into`]), which then has
+/// the last word. From LarpCeption (larpalpatin/LarpCeption 9b9beb9).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        let d = d.as_mut().ok_or(INVALID_DATA)?;
+        d.zlib(source, out).map_err(|_| INVALID_DATA)
+    })
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1512,6 +1529,60 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::{inflate_into, inflate_libdeflate};
+
+    fn zlib(data: &[u8], level: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+        let config = zlib_rs::DeflateConfig { level, ..Default::default() };
+        let (packed, rc) = zlib_rs::compress_slice(&mut buf, data, config);
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    /// Text-like bytes with repeats, and noise: both decoders give the same
+    /// bytes, also with bytes after the stream and room past its end.
+    #[test]
+    fn libdeflate_inflates_as_zlib_rs_does() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        let text: Vec<u8> = (0..200_000).map(|i| b"larp streams chunks "[i % 20] ^ u8::from(i % 977 == 0)).collect();
+        let rough: Vec<u8> = (0..70_000).map(|_| noise()).collect();
+        for data in [&text[..], &rough[..], &[][..]] {
+            for level in [0, 1, 6, 9] {
+                let mut packed = zlib(data, level);
+                packed.extend_from_slice(&[0xAB; 7]);
+                let (mut a, mut b) = (vec![0u8; data.len() + 64], vec![0u8; data.len() + 64]);
+                let n = inflate_libdeflate(&packed, &mut a).expect("libdeflate");
+                let m = inflate_into(&packed, &mut b).expect("zlib_rs");
+                assert_eq!((n, &a[..n]), (m, &b[..m]));
+                assert_eq!(&a[..n], data);
+            }
+        }
+    }
+
+    /// A broken checksum or too little room is refused, as `zlib_rs` refuses it.
+    #[test]
+    fn libdeflate_refuses_what_zlib_rs_refuses() {
+        let data = vec![7u8; 4096];
+        let mut packed = zlib(&data, 6);
+        let mut out = vec![0u8; 4095];
+        assert!(inflate_libdeflate(&packed, &mut out).is_err());
+        assert!(inflate_into(&packed, &mut out).is_err());
+        let last = packed.len() - 1;
+        packed[last] ^= 1;
+        let mut out = vec![0u8; 4096];
+        assert!(inflate_libdeflate(&packed, &mut out).is_err());
+        assert!(inflate_into(&packed, &mut out).is_err());
     }
 }
 
