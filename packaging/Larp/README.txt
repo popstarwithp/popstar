@@ -1,26 +1,32 @@
-popstar {VERSION} ({COMMIT}) - Windows - GPL-3.0-or-later
-==========================================================
+popstar {VERSION} ({COMMIT}) - Windows
+=======================================
 
-popstar is a fork of LarpCity (https://github.com/larpcity/larp).
-It is NOT an official LarpCity build. Source: https://github.com/popstarwithp/popstar/tree/{COMMIT}
-What changed: CHANGELOG.md. Highlights and performance: RELEASE_NOTES.md. Credits: README.md.
-
-This package contains NO game files. You need your own copy of the game.
+popstar is a fork of LarpCity (https://github.com/larpcity/larp), not an official LarpCity build.
+This package contains NO game files: you need your own copy of the game.
 
 INSTALL
 -------
-1. Extract the zip anywhere (not inside the game's folder). You get a "Larp" folder.
-2. Run  configure.cmd  once and pick your game folder (the folder with the game's .exe).
-3. NVIDIA cards: raise the driver's shader heap once. From an Administrator PowerShell in Larp\bin:
+1. Extract the zip to a new folder, not inside the game's folder. You get a "Larp" folder.
+2. Coming from a LarpCity folder: run update-from-old-folder.cmd, pick the old folder and choose
+   Copy. Your saves, settings and shader cache come over; the old folder keeps working.
+   New install: run configure.cmd and pick the game's folder (the one with the game's .exe).
+3. NVIDIA cards, once: from an Administrator PowerShell in Larp\bin, run
        .\larp.exe nv-profile --mb 2048
-4. Run  series-x.cmd  (Xbox Series X) or  series-s.cmd  (Series S, for 6-12 GB VRAM cards).
-5. The first start builds the shader cache (slow, up to 30-60 minutes). Let it finish once.
+4. Play: series-x.cmd, or series-s.cmd for cards with 6-12 GB of video memory.
+   Without a shader cache, the first start builds it: 30-60 minutes, once.
+   After an update, the first start redoes a short warm-up at the menu.
 
-UPDATING FROM A LARPCITY FOLDER
--------------------------------
-Run update-from-old-folder.cmd from the new folder and pick the old one: it copies your saves
-and settings and moves (or, if you pick Copy, copies) the shader cache. The old folder keeps its saves.
-The translated shaders are reused; the first start redoes the pipeline warm-up at the menu.
-Choose Copy if you want to keep the old folder working: going back is then just starting the old one.
+GOING BACK
+----------
+Start your old LarpCity folder again. With Copy, nothing in it was changed.
 
-Frame rate (30, 40, 60, 120, 240 or unlimited) and texture budget: options.ini. Everything else: F10 in game.
+OPTIONS
+-------
+options.ini: frame rate (30, 40, 60, 120, 240 or unlimited) and texture budget.
+Everything else: F10 in the game.
+
+MORE
+----
+What changed and where it came from: CHANGELOG.md. Highlights and performance: RELEASE_NOTES.md.
+Credits: README.md. Source: https://github.com/popstarwithp/popstar/tree/{COMMIT}
+Licence: GPL-3.0-or-later (LICENSE.txt). libdeflate: MIT (third-party\libdeflate-COPYING.txt).
