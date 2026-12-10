@@ -3,6 +3,20 @@
 popstar is a fork of [larpcity/larp](https://github.com/larpcity/larp). Each release lists what
 changed since the one before; the first lists everything since the fork's upstream base.
 
+## popstar 2026.12.10
+
+Patch release.
+
+- **Fixed: memory lost at every launch** (2026.12.09 and 2026.12.09.1). The fed graphics heap's
+  copies read in place from the title's memory (295d353) opened the title's sections as heaps of
+  the card's (`OpenExistingHeapFromFileMapping`); each run then left the section's commit, about
+  190 MB, charged until Windows restarted, however it ended. A standalone program shows the same for
+  any section opened so. Reverted: the copies go through upload memory again. About 5 % fewer fps
+  in a lap than 2026.12.09.1 (29.1 against 31.2 fps, three laps against one).
+- **Fixed: a plain `WM_CLOSE` (Task Manager's End task) left the game running without a window**,
+  and the window larp then made could not be closed; it now ends the game like the close button.
+  From LarpCity.
+
 ## popstar 2026.12.09.1
 
 Patch release.

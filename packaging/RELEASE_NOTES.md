@@ -1,3 +1,40 @@
+# popstar 2026.12.10
+
+A patch release. Everyone on 2026.12.09 or 2026.12.09.1 should update.
+
+## What it fixes
+
+- **Memory lost at every launch (2026.12.09 and 2026.12.09.1).** Each time the game ran, about
+  190 MB of the PC's memory stayed reserved after it closed, however it closed (normally, by a crash
+  or from Task Manager). The reserved memory showed in no program and was only freed by restarting
+  Windows. After a few dozen launches without a restart this could fill the PC's memory limit, and the
+  game, or other programs, then failed to start or crashed with out-of-memory errors. The cause was a
+  way of copying the game's graphics memory to the card, added in 2026.12.09; it has been removed and
+  the copies go the way they went before. **If you have played those versions since your last restart,
+  restart Windows once to get the memory back.**
+- **The game could not be closed from Task Manager.** Closing the window the way Task Manager's
+  "End task" and some launchers and tools do left the game running without a window, and the window
+  could then not be closed any more. Such a close now ends the game like the window's close button.
+  (This came from LarpCity and was in every earlier version.)
+
+## Frame rate
+
+The removed copy route was faster. On the same test PC and route (2560x1440, DLSS Balanced), three
+benchmark laps of this release measured **29.6, 28.3 and 29.5 fps**, with a median frame of 32–35 ms
+and the 1 % slowest frames at 52–54 ms. One lap of 2026.12.09.1, run the same day, measured
+**31.2 fps** (31.0 ms and 48.2 ms). That is about 5 % fewer frames per second. It is measured against
+that single lap, and a single lap varies by about ±1 fps, so the true cost may be somewhat smaller or
+larger. Not losing memory at every launch is worth it.
+
+## Install
+
+Same as 2026.12.09 below. Coming from 2026.12.09 or 2026.12.09.1: extract to a new folder and run
+`update-from-old-folder.cmd` with **Copy**, or replace `bin\larp.exe` in your current folder.
+
+## Known issues
+
+Unchanged; see below.
+
 # popstar 2026.12.09.1
 
 A patch release. Everyone on 2026.12.09 should update.
