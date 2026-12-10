@@ -161,29 +161,6 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     true
 }
 
-/// The views that show `[at, at + len)`, in address order, as `(section,
-/// offset in it, title address, bytes)`, runs of one section that follow
-/// on joined, into `out`: false if a byte of it no view shows.
-pub(crate) fn runs(at: usize, len: usize, out: &mut Vec<(usize, u64, usize, usize)>) -> bool {
-    out.clear();
-    let v = views();
-    let end = at.saturating_add(len);
-    let mut a = at;
-    while a < end {
-        let Some((&base, &(bytes, section, offset))) = v.views.range(..=a).next_back().filter(|(base, view)| **base + view.0 > a) else {
-            return false;
-        };
-        let b = end.min(base + bytes);
-        let off = offset + (a - base) as u64;
-        match out.last_mut() {
-            Some(last) if last.0 == section && last.1 + last.3 as u64 == off => last.3 += b - a,
-            _ => out.push((section, off, a, b - a)),
-        }
-        a = b;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,22 +229,6 @@ mod tests {
             by_range(base + 16 * b, 4 * b, 64),
             (4..8).map(|i| base + i * b).collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn runs_follow_the_views_and_join_what_follows_on() {
-        let (section, other, base) = (0x5ec7_1003, 0x5ec7_1004, 0x7700_0000_0000);
-        let b = ALIAS_BLOCK;
-        // Two views that follow on in one section, then one of another.
-        map(base, 2 * b, section, 0);
-        map(base + 2 * b, 2 * b, section, 2 * b as u64);
-        map(base + 4 * b, b, other, 8 * b as u64);
-        let mut out = Vec::new();
-        assert!(runs(base + 16, 5 * b - 32, &mut out));
-        assert_eq!(out, [(section, 16, base + 16, 4 * b - 16), (other, 8 * b as u64, base + 4 * b, b - 16)]);
-        // Past the last view: not all shown.
-        assert!(!runs(base + 4 * b, 2 * b, &mut out));
-        assert!(!runs(base - 16, 32, &mut out));
     }
 
     #[test]
