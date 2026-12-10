@@ -240,11 +240,19 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// A close of the window the title is shown in: the title ends.
+fn window_closed() {
+    end_title("window closed", Box::new(|| {}));
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        // A close of the layer's own window (made when the title's is gone)
+        // ends the title as a close of the title's does.
+        larp_gpu::on_window_close(window_closed);
     }
     if hwnd.is_null() {
         return;
@@ -315,10 +323,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // A user close (close button, Alt+F4, window or taskbar menu), or a
+    // plain WM_CLOSE (Task Manager's End task, other programs): a console
+    // title never sees either. Passed on, a WM_CLOSE destroys the window
+    // and the title goes on without one; the title ends instead.
+    if larp_gpu::is_window_close(message, wparam) {
+        window_closed();
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu

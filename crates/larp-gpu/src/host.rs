@@ -18410,6 +18410,25 @@ pub fn dispatch_presenter_message(
         .is_some_and(|handler| handler(hwnd, message, wparam, lparam))
 }
 
+/// Whether `message` (with `wparam`) asks a window to close: the close a
+/// user's close button, Alt+F4 or the window menu sends (`SC_CLOSE`), or a
+/// plain `WM_CLOSE` (Task Manager's End task, other programs).
+pub fn is_window_close(message: u32, wparam: usize) -> bool {
+    message == WM_CLOSE || (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE as usize)
+}
+
+/// What a close of the window the picture is shown in does, when that
+/// window is the layer's own ([`make_window`], made when the title's is
+/// gone): the runtime (`larp-hle`) ends the title as for a close of its own
+/// window. Without it the close would only destroy the window, and the next
+/// present would make another.
+static ON_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what a close of the layer's own window does ([`ON_WINDOW_CLOSE`]).
+pub fn on_window_close(close: fn()) {
+    let _ = ON_WINDOW_CLOSE.set(close);
+}
+
 fn handle_presenter_window_proc(
     hwnd: *mut std::ffi::c_void,
     message: u32,
@@ -18419,6 +18438,12 @@ fn handle_presenter_window_proc(
     // Suppress keyboard menu activation (Alt / F10) so Windows never stalls
     // the presenter window thread in a modal menu loop (mirroring `lifecycle.rs`).
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+        return true;
+    }
+    if is_window_close(message, wparam)
+        && let Some(close) = ON_WINDOW_CLOSE.get()
+    {
+        close();
         return true;
     }
     if alt_enter(hwnd, message, wparam, lparam) {
@@ -18778,6 +18803,50 @@ mod presenter_window_proc_tests {
             SHOWN_IN.store(self.prev_shown_in, Ordering::Release);
             RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+    }
+
+    #[test]
+    fn a_close_is_the_close_button_or_a_plain_close() {
+        use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_CLOSE, WM_DESTROY};
+        assert!(super::is_window_close(WM_CLOSE, 0));
+        assert!(super::is_window_close(WM_SYSCOMMAND, SC_CLOSE as usize));
+        // The low four bits of an SC_ code are the system's own.
+        assert!(super::is_window_close(WM_SYSCOMMAND, SC_CLOSE as usize | 0x3));
+        assert!(!super::is_window_close(WM_SYSCOMMAND, SC_KEYMENU as usize));
+        assert!(!super::is_window_close(WM_SYSCOMMAND, SC_RESTORE as usize));
+        assert!(!super::is_window_close(WM_DESTROY, 0));
+    }
+
+    /// A close of the layer's own window goes to the runtime's close (which
+    /// ends the title) and no further: not to the message handler, and not
+    /// to `DefWindowProcW`, which would only destroy the window.
+    #[test]
+    fn a_close_of_the_layers_window_ends_the_title() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_CLOSE};
+        static CLOSES: AtomicUsize = AtomicUsize::new(0);
+        fn closed() {
+            CLOSES.fetch_add(1, Ordering::SeqCst);
+        }
+        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
+        let prev_handler = on_presenter_message(None);
+        let _restore = RestoreGuard {
+            prev_handler,
+            prev_shown_in,
+        };
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::on_window_close(closed);
+        assert!(on_presenter_message(Some(test_handler)).is_none());
+        let fake_hwnd = 0x5151usize as *mut c_void;
+        let before = CLOSES.load(Ordering::SeqCst);
+        assert!(handle_presenter_window_proc(fake_hwnd, WM_CLOSE, 0, 0));
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)),
+            LRESULT(0)
+        );
+        assert_eq!(CLOSES.load(Ordering::SeqCst), before + 2);
+        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 
     #[test]
